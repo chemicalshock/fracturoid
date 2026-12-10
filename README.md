@@ -1,8 +1,8 @@
-![Fracturoids logo](src/assets/textures/fracturoid_logo.png)
+![Fracturoid logo](src/assets/textures/fracturoid_logo.png)
 
-# Fracturoids
+# Fracturoid
 
-Fracturoids is a vector-style arcade shooter written in Fracture. Turn, thrust, and coast through a wraparound asteroid field. Break up rocks to score points, steer clear of mines, and collect the pickups left in the debris. A shield can buy you time to line up a shot, while weapons like the spread gun, laser, and gravity bomb give you different ways to clear a path. Your best score carries over between runs.
+Fracturoid is a vector-style arcade shooter written in Fracture. Turn, thrust, and coast through a wraparound asteroid field. Break up rocks to score points, steer clear of mines, and collect the pickups left in the debris. A shield can buy you time to line up a shot, while weapons like the spread gun, laser, and gravity bomb give you different ways to clear a path. Your best score carries over between runs.
 
 ## Controls
 
@@ -40,22 +40,22 @@ On other Linux distributions, use your package manager to install the GLFW 3 run
 
 1. Select **64-bit Windows binaries** on the [GLFW download page](https://www.glfw.org/download.html#windows-pre-compiled-binaries).
 2. Extract the ZIP and locate `glfw3.dll` inside it.
-3. Copy the DLL into `bld/windows-x86_64/`, beside `fracturoids.exe`. Keep the DLL with the executable if you move the game.
+3. Copy the DLL into `bld/windows-x86_64/`, beside `fracturoid.exe`. Keep the DLL with the executable if you move the game.
 
 ### Launch the game
 
 On Linux x86-64, launch the game with:
 
 ```sh
-./bld/linux-x86_64/fracturoids
+./bld/linux-x86_64/fracturoid
 ```
 
-On Windows x86-64, run `bld/windows-x86_64/fracturoids.exe`. The game needs GLFW 3 and an OpenGL-capable graphics driver. Keep the generated `assets/` directory beside the executable when moving a build. It contains the shaders, logo, and local high-score file.
+On Windows x86-64, run `bld/windows-x86_64/fracturoid.exe`. The game needs GLFW 3 and an OpenGL-capable graphics driver. Keep the generated `assets/` directory beside the executable when moving a build. It contains the shaders, logo, and local high-score file.
 
 ## Credits
 
-Created by Colin J.D. Stewart. Fracturoids uses GLFW for windowing and input and OpenGL for rendering.
+Created by Colin J.D. Stewart. Fracturoid uses GLFW for windowing and input and OpenGL for rendering.
 
 ## License
 
-Fracturoids is licensed under the [Apache License, Version 2.0](LICENSE).
+Fracturoid is licensed under the [Apache License, Version 2.0](LICENSE).

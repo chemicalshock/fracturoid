@@ -6,12 +6,12 @@ entry = "src/main.frac"
 .build
 target = "linux-x86_64"
 type = "executable"
-output = "bld/linux-x86_64/fracturoids"
+output = "bld/linux-x86_64/fracturoid"
 
 .build
 target = "windows-x86_64"
 type = "executable"
-output = "bld/windows-x86_64/fracturoids.exe"
+output = "bld/windows-x86_64/fracturoid.exe"
 
 .external.assets
 source = "src/assets"

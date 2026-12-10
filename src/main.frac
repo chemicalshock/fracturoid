@@ -2,7 +2,7 @@
 // -------------------------------------------------------------
 //
 //!\file main.frac
-//!\brief Runs the vector Fracturoids game with a clickable start menu and a bitmap HUD.
+//!\brief Runs the vector Fracturoid game with a clickable start menu and a bitmap HUD.
 //!\author Colin J.D. Stewart
 //
 // -------------------------------------------------------------
@@ -1182,7 +1182,7 @@ f::run_menu [handle, shaders, api, logo]
         else
         {
             [hud_colour] set_colour;
-            let title = "FRACTUROIDS";
+            let title = "FRACTUROID";
             let title_x = (width - title:size * 6 * 4) / 2;
             [title, title_x, height * 0.82, 4, width, height] draw_text;
         }
@@ -1502,7 +1502,7 @@ f::run_game [handle, world, shaders, api, high_score]
     }
 }
 
-let handle = [1080, 768, "Fracture | Fracturoids"] glfw::open;
+let handle = [1080, 768, "Fracture | Fracturoid"] glfw::open;
 if [handle:typename != "foreign_pointer"] do
 {
     ["Could not open a GLFW window. Check that a graphical session and OpenGL are available."] print;
