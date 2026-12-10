@@ -1,0 +1,91 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file kit.frac
+//!\brief Shared shot constructors and weapon ammo bookkeeping.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import math;
+
+module::kit
+{
+    //
+    //!\brief Creates a shot leaving the nose of the given ship.
+    //
+    f::new_shot [ship, elapsed]
+    {
+        const shot_speed = 560.0;
+        let cos_angle = [ship.angle] math::cos;
+        let sin_angle = [ship.angle] math::sin;
+        ret ["shot", ship.x + cos_angle * 16.0, ship.y + sin_angle * 16.0,
+            ship.vx + cos_angle * shot_speed, ship.vy + sin_angle * shot_speed, elapsed] make_shot;
+    }
+
+    //
+    //!\brief Creates a shot flying along the given heading from a point.
+    //
+    f::new_shot_angle [x, y, angle, speed, kind, elapsed]
+    {
+        let cos_angle = [angle] math::cos;
+        let sin_angle = [angle] math::sin;
+        ret [kind, x, y, cos_angle * speed, sin_angle * speed, elapsed] make_shot;
+    }
+
+    //
+    //!\brief Creates a homing missile leaving the nose of the given ship.
+    //
+    f::new_missile [ship, elapsed]
+    {
+        const missile_speed = 420.0;
+        let cos_angle = [ship.angle] math::cos;
+        let sin_angle = [ship.angle] math::sin;
+        ret ["missile", ship.x + cos_angle * 16.0, ship.y + sin_angle * 16.0,
+            cos_angle * missile_speed, sin_angle * missile_speed, elapsed] make_shot;
+    }
+
+    //
+    //!\brief Returns the rounds carried for the named weapon, or zero when not carried.
+    //
+    f::weapon_ammo [weapons, name]
+    {
+        foreach [weapons -> weapon] do
+        {
+            if [weapon.name == name] do
+            {
+                ret weapon.ammo;
+            }
+        }
+        ret 0;
+    }
+
+    //
+    //!\brief Returns a new weapons list with the named weapon's ammo adjusted by the amount.
+    //
+    f::add_ammo [weapons, name, amount]
+    {
+        let current = [weapons, name] weapon_ammo;
+        let ammo = current + amount;
+        let kept = weapons where [value.name != name];
+        if [ammo > 0] do
+        {
+            let entry = [name = name, ammo = ammo];
+            [entry] kept:append;
+        }
+        ret kept;
+    }
+}
+
+//
+//!\brief Creates a projectile with the shared lifetime and attachment fields.
+//
+f::make_shot [kind, x, y, vx, vy, elapsed]
+{
+    ret [
+        kind = kind, x = x, y = y, vx = vx, vy = vy,
+        born = elapsed, dead = 0,
+        attached = 0, attach_at = 0.0,
+        anchor_x = 0.0, anchor_y = 0.0
+    ];
+}

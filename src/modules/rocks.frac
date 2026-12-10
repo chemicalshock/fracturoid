@@ -1,0 +1,181 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file rocks.frac
+//!\brief Owns the rock entities: shapes, wrapping, scoring, and wave spawns.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import math;
+import random;
+
+module::rocks
+{
+    //
+    //!\brief Returns the collision radius for a rock of the given size class.
+    //
+    f::rock_radius [size]
+    {
+        if [size == 3] do
+        {
+            ret 44.0;
+        }
+        if [size == 2] do
+        {
+            ret 22.0;
+        }
+        ret 11.0;
+    }
+
+    //
+    //!\brief Returns the score awarded for destroying a rock of the given size.
+    //
+    f::rock_score [size]
+    {
+        if [size == 1] do
+        {
+            ret 100;
+        }
+        if [size == 2] do
+        {
+            ret 40;
+        }
+        ret 20;
+    }
+
+    //
+    //!\brief Wraps a coordinate into the field span between the two edges.
+    //
+    f::wrap_value [value, low, high]
+    {
+        let span = high - low;
+        if [value < low] do
+        {
+            value += span;
+        }
+        if [value > high] do
+        {
+            value -= span;
+        }
+        ret value;
+    }
+
+    //
+    //!\brief Creates one jagged rock with a random spin and heading.
+    //!\param type - 0 standard, 1 ice (cracks then breaks), 2 metal (tough).
+    //
+    f::new_rock [x, y, size, angle, speed, type]
+    {
+        let shape = [];
+        for [index in 0 .. 11] do
+        {
+            let jitter = 0.7 + [0, 45] random::int * 1%;
+            [jitter] shape:append;
+        }
+        let spin = [0, 400] random::int * 1% - 2.0;
+        // a private random value seeds the surface noise shader per rock
+        let noise = [0, 100000] random::int * 1%;
+        // tough rocks soak up several hits before they break apart
+        let hits = 1;
+        if [type == 1] do
+        {
+            hits = 2;
+        }
+        if [type == 2] do
+        {
+            hits = 3 + [0, 2] random::int;
+        }
+        let cos_angle = [angle] math::cos;
+        let sin_angle = [angle] math::sin;
+        ret [
+            x = x, y = y,
+            vx = cos_angle * speed, vy = sin_angle * speed,
+            size = size, spin = spin, shape = shape, noise = noise,
+            type = type, hits = hits, hit_at = -1.0, cracked = 0, dead = 0
+        ];
+    }
+
+    //
+    //!\brief Adds the next wave of rocks entering from random field edges.
+    //
+    f::spawn_wave [state]
+    {
+        state.wave += 1;
+        let wave = state.wave;
+        let width = state.width;
+        let height = state.height;
+        let count = wave + 2;
+        if [count > 12] do
+        {
+            count = 12;
+        }
+        for [index in 0 .. count - 1] do
+        {
+            // a chance chain picks each edge with an exact quarter share; the
+            // previous [0, 3] random::int draw never reached edge 3 (upper bound
+            // is exclusive), so rocks never spawned from the left edge
+            let edge = chance [25%] do
+            {
+                ret 0;
+            }
+            else chance [25%] do
+            {
+                ret 1;
+            }
+            else chance [25%] do
+            {
+                ret 2;
+            }
+            else do
+            {
+                ret 3;
+            };
+            let x = 0.0;
+            let y = 0.0;
+            let heading = 0.0;
+            if [edge == 0] do
+            {
+                x = [0, width] random::int * 1.0;
+                y = 0.0;
+                heading = 1.5707963;
+            }
+            else if [edge == 1] do
+            {
+                x = width;
+                y = [0, height] random::int * 1.0;
+                heading = 3.1415927;
+            }
+            else if [edge == 2] do
+            {
+                x = [0, width] random::int * 1.0;
+                y = height;
+                heading = 0.0;
+            }
+            else
+            {
+                x = 0.0;
+                y = [0, height] random::int * 1.0;
+                heading = 3.1415927;
+            }
+            heading += [0, 180] random::int * 1% - 0.9;
+            let speed = [30, 60 + wave * 5] random::int * 1.0;
+            // metal stays rare, ice is uncommon, and the rest are standard rock
+            let type = chance [8%] do
+            {
+                ret 2;
+            }
+            else chance [20%] do
+            {
+                ret 1;
+            }
+            else do
+            {
+                ret 0;
+            };
+            let rock = [x, y, 3, heading, speed, type] new_rock;
+            [rock] state.asteroids:append;
+        }
+        state.next_wave_at = state.elapsed + 1.6;
+    }
+}

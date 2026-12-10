@@ -1,0 +1,65 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file spread.frac
+//!\brief The spread gun: a fan of three or five shots per press, spending ammo.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import math;
+import random;
+
+import "kit.frac" as kit;
+
+module::spread
+{
+    //
+    //!\brief Fires a three or five shot fan while it is the selected weapon.
+    //!\param state - The mutable game state hash created by the game.
+    //!\param controls - A hash with a fire flag rising while the fire key is held.
+    //!\param dt - The fixed simulation step in seconds.
+    //
+    f::fire [state, controls, dt]
+    {
+        const spread_cooldown = 0.35;
+        const spread_step = 0.22;
+        const spread_shot_speed = 560.0;
+        if [state.spread_ready_at == null] do
+        {
+            state.spread_ready_at = 0.0;
+        }
+        if [state.active_weapon == "spread" and controls.fire > 0] do
+        {
+            let ship = state.ship;
+            if [ship != null] do
+            {
+                if [state.elapsed >= state.spread_ready_at] do
+                {
+                    let ammo = [state.weapons, "spread"] kit::weapon_ammo;
+                    if [ammo > 0] do
+                    {
+                        let count = 3;
+                        if [[0, 2] random::int > 0] do
+                        {
+                            count = 5;
+                        }
+                        let cos_angle = [ship.angle] math::cos;
+                        let sin_angle = [ship.angle] math::sin;
+                        let origin_x = ship.x + cos_angle * 16.0;
+                        let origin_y = ship.y + sin_angle * 16.0;
+                        for [i in 0 .. count - 1] do
+                        {
+                            let offset = (i - (count - 1) / 2.0) * spread_step;
+                            let shot = [origin_x, origin_y, ship.angle + offset,
+                                spread_shot_speed, "spread", state.elapsed] kit::new_shot_angle;
+                            [shot] state.bullets:append;
+                        }
+                        state.spread_ready_at = state.elapsed + spread_cooldown;
+                        state.weapons = [state.weapons, "spread", -1] kit::add_ammo;
+                    }
+                }
+            }
+        }
+    }
+}

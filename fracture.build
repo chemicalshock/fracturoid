@@ -1,0 +1,18 @@
+manifest_version = 1
+
+.application
+entry = "src/main.frac"
+
+.build
+target = "linux-x86_64"
+type = "executable"
+output = "bld/linux-x86_64/fracturoids"
+
+.build
+target = "windows-x86_64"
+type = "executable"
+output = "bld/windows-x86_64/fracturoids.exe"
+
+.external.assets
+source = "src/assets"
+destination = "assets"

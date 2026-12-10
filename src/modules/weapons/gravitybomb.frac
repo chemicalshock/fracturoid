@@ -1,0 +1,54 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file gravitybomb.frac
+//!\brief The gravity bomb: it sticks to a rock, drags objects in, then blasts.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import math;
+
+import "kit.frac" as kit;
+
+module::gravitybomb
+{
+    //
+    //!\brief Lobs a gravity bomb while it is the selected weapon and fire is held.
+    //!\param state - The mutable game state hash created by the game.
+    //!\param controls - A hash with a fire flag rising while the fire key is held.
+    //!\param dt - The fixed simulation step in seconds.
+    //
+    f::fire [state, controls, dt]
+    {
+        const gravity_shot_speed = 280.0;
+        const gravity_cooldown = 1.6;
+        if [state.gravity_ready_at == null] do
+        {
+            state.gravity_ready_at = 0.0;
+        }
+        if [state.active_weapon == "gravity" and controls.fire > 0] do
+        {
+            let ship = state.ship;
+            if [ship != null] do
+            {
+                if [state.elapsed >= state.gravity_ready_at] do
+                {
+                    let ammo = [state.weapons, "gravity"] kit::weapon_ammo;
+                    if [ammo > 0] do
+                    {
+                        let cos_angle = [ship.angle] math::cos;
+                        let sin_angle = [ship.angle] math::sin;
+                        let origin_x = ship.x + cos_angle * 16.0;
+                        let origin_y = ship.y + sin_angle * 16.0;
+                        let bomb_shot = [origin_x, origin_y, ship.angle,
+                            gravity_shot_speed, "gravity", state.elapsed] kit::new_shot_angle;
+                        [bomb_shot] state.bullets:append;
+                        state.gravity_ready_at = state.elapsed + gravity_cooldown;
+                        state.weapons = [state.weapons, "gravity", -1] kit::add_ammo;
+                    }
+                }
+            }
+        }
+    }
+}

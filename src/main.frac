@@ -1,0 +1,1610 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file main.frac
+//!\brief Runs the vector Fracturoids game with a clickable start menu and a bitmap HUD.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import glfw;
+import opengl as gl;
+import modules/asteroids as sim;
+
+// the palette as hex colour literals; swizzling a colour yields 0-255 ints,
+// so set_colour divides by 255 before handing the triple to OpenGL
+let rock_colour = #B3B8C7;
+let hull_colour = #D1E0FF;
+let shield_colour = #6B7A99;
+let flame_colour = #FF9E33;
+let shot_colour = #9ED9FF;
+let missile_colour = #FFC24D;
+let health_colour = #2ECC71;
+let health_boost_colour = #67DDE8;
+let laser_colour = #7DF9FF;
+let spread_colour = #C792EA;
+let bomb_colour = #FF7043;
+let gravity_colour = #5C6BC0;
+let mine_colour = #FF5252;
+let pellet_colour = #FFE066;
+let boost_colour = #FFEB3B;
+let shield_fx_colour = #4FC3F7;
+let hud_colour = #EBF2FF;
+let fps_good_colour = #2ECC71;
+let fps_bad_colour = #E74C3C;
+let menu_fill_colour = #1B2A4A;
+let menu_hover_colour = #2E4A7A;
+
+//
+//!\brief Sets the current OpenGL colour from a hex colour literal.
+//!\param colour - A colour value built with a #RRGGBB literal or interpolated with ~ at.
+//
+f::set_colour [colour]
+{
+    [colour.red * 1.0 / 255.0, colour.green * 1.0 / 255.0, colour.blue * 1.0 / 255.0] gl::colour;
+}
+
+//
+//!\brief Builds the axis offsets needed to draw across a wrapped field edge.
+//
+f::wrap_offsets [value, low, high, margin]
+{
+    let offsets = [0.0];
+    if [value < low + margin] do
+    {
+        [high - low] offsets:append;
+    }
+    if [value > high - margin] do
+    {
+        [low - high] offsets:append;
+    }
+    ret offsets;
+}
+
+//
+//!\brief Maps one screen-space pixel coordinate into normalised device space.
+//
+f::to_ndc [value, extent]
+{
+    ret value * 2.0 / extent - 1.0;
+}
+
+//
+//!\brief Returns the directory that contains the running entry file, with a trailing slash.
+//
+f::app_directory []
+{
+    let directory = [] script::app_directory;
+    if [directory:typename == "string"] do
+    {
+        ret directory + "/";
+    }
+    let entry = [] script::path;
+    let pattern = [entry, "^.*[/\\\\]"] string::grep;
+    ret [entry, 0, pattern.end] string::slice;
+}
+
+//
+//!\brief Reads a fragment shader from the assets/shaders directory beside the entry file.
+//
+f::read_shader [name]
+{
+    let directory = [] app_directory;
+    let path = directory + "assets/shaders/" + name;
+    let shader_file = [path, "rb"] file:new;
+    let shader_source = shader_file:readall;
+    shader_file:close;
+    ret shader_source;
+}
+
+//
+//!\brief Uploads the raw RGBA logo beside the entry file as a GL texture.
+//!\returns The texture name, or 0 when the file is missing or empty.
+//
+f::load_logo_texture []
+{
+    const gl_texture_2d = 0x0DE1;
+    const gl_rgba = 0x1908;
+    const gl_unsigned_byte = 0x1401;
+    const gl_texture_min_filter = 0x2801;
+    const gl_texture_mag_filter = 0x2800;
+    const gl_linear = 0x2601;
+    const gl_texture_wrap_s = 0x2802;
+    const gl_texture_wrap_t = 0x2803;
+    const gl_clamp_to_edge = 0x812F;
+    const gl_texture_env = 0x2300;
+    const gl_texture_env_mode = 0x2200;
+    const gl_modulate = 0x2100;
+
+    let directory = [] app_directory;
+    let path = directory + "assets/textures/fracturoid_logo.rgba";
+
+    if [![path] file::exists] do
+    {
+        ret 0;
+    }
+
+    let logo_file = [path, "rb"] file:new;
+    let data = logo_file:readall;
+    logo_file:close;
+
+    if [data:size == 0] do
+    {
+        ret 0;
+    }
+
+    // the loader trusts the asset pipeline: the .rgba file must be the raw
+    // 8-bit RGBA dump of a 1024x256 PNG (see the ImageMagick step in idea.log)
+    let pixels = [data:size] ffi::alloc;
+    [pixels, 0, data] ffi::write_bytes;
+    let texture = [] gl::gen_texture;
+    [gl_texture_2d, texture] gl::bind_texture;
+    [gl_texture_2d, gl_texture_min_filter, gl_linear] gl::tex_parameter_i;
+    [gl_texture_2d, gl_texture_mag_filter, gl_linear] gl::tex_parameter_i;
+    [gl_texture_2d, gl_texture_wrap_s, gl_clamp_to_edge] gl::tex_parameter_i;
+    [gl_texture_2d, gl_texture_wrap_t, gl_clamp_to_edge] gl::tex_parameter_i;
+    [gl_texture_env, gl_texture_env_mode, gl_modulate] gl::tex_env_i;
+    [gl_texture_2d, 0, gl_rgba, 1024, 256, 0, gl_rgba, gl_unsigned_byte, pixels] gl::tex_image_2d;
+
+    ret texture;
+}
+
+//
+//!\brief Returns the file path used to persist the high score beside the entry file.
+//
+f::high_score_path []
+{
+    let directory = [] app_directory;
+    ret directory + "assets/highscore.txt";
+}
+
+//
+//!\brief Loads the stored high score, returning zero when the file is missing or empty.
+//
+f::load_high_score []
+{
+    let path = [] high_score_path;
+    if [![path] file::exists] do
+    {
+        ret 0;
+    }
+    let score_file = [path, "rb"] file:new;
+    let text = score_file:readall;
+    score_file:close;
+    // tolerate a trailing newline left by an external editor
+    let newline = [text, "\n"] string::find;
+    if [newline != null] do
+    {
+        text = [text, 0, newline] string::slice;
+    }
+    if [text:size == 0] do
+    {
+        ret 0;
+    }
+    ret [text] string::parse_literal;
+}
+
+//
+//!\brief Overwrites the stored high score with the given value.
+//
+f::save_high_score [value]
+{
+    let path = [] high_score_path;
+    let score_file = [path, "w"] file:new;
+    [[value] string::from_value] score_file:write;
+    score_file:close;
+}
+
+//
+//!\brief Resolves the effect uniforms of one program into a shader entry hash.
+//
+f::shader_entry [api, program]
+{
+    let progress = [api.uniform_location, [program, "progress"]] glfw::call_gl;
+    let extent = [api.uniform_location, [program, "extent"]] glfw::call_gl;
+    let centre = [api.uniform_location, [program, "centre"]] glfw::call_gl;
+    let seed = [api.uniform_location, [program, "seed"]] glfw::call_gl;
+    let tint = [api.uniform_location, [program, "tint"]] glfw::call_gl;
+
+    ret [
+        program = program, progress = progress, extent = extent,
+        centre = centre, seed = seed, tint = tint
+    ];
+}
+
+//
+//!\brief Renders one effect as an additive, shader-shaded quad in pixel space.
+//
+f::draw_effect [effect, entry, api, now, width, height]
+{
+    const gl_quads = 0x0007;
+    let progress = (now - effect.born) / effect.duration;
+    [api.use, [entry.program]] glfw::call_gl;
+    [api.uniform_float, [entry.progress, progress]] glfw::call_gl;
+    [api.uniform_float, [entry.extent, effect.extent]] glfw::call_gl;
+    [api.uniform_vec2, [entry.centre, effect.x, effect.y]] glfw::call_gl;
+    [api.uniform_float, [entry.seed, effect.seed]] glfw::call_gl;
+
+    if [effect.kind == "explosion"] do
+    {
+        [api.uniform_vec3, [entry.tint, 1.0, 0.42, 0.10]] glfw::call_gl;
+    }
+    else if [effect.kind == "pickup"] do
+    {
+        [api.uniform_vec3, [entry.tint, 0.25, 0.95, 0.55]] glfw::call_gl;
+    }
+    else
+    {
+        [api.uniform_vec3, [entry.tint, 0.55, 0.78, 1.0]] glfw::call_gl;
+    }
+
+    let x0 = effect.x - effect.extent;
+    let x1 = effect.x + effect.extent;
+    let y0 = effect.y - effect.extent;
+    let y1 = effect.y + effect.extent;
+
+    let ndc_x0 = [x0, width] to_ndc;
+    let ndc_x1 = [x1, width] to_ndc;
+    let ndc_y0 = [y0, height] to_ndc;
+    let ndc_y1 = [y1, height] to_ndc;
+
+    [gl_quads] gl::begin;
+    [ndc_x0, ndc_y0, 0.0] gl::vertex;
+    [ndc_x1, ndc_y0, 0.0] gl::vertex;
+    [ndc_x1, ndc_y1, 0.0] gl::vertex;
+    [ndc_x0, ndc_y1, 0.0] gl::vertex;
+    [] gl::end;
+}
+
+//
+//!\brief Draws every live effect, skipping kinds whose shader program failed to build.
+//
+f::draw_effects [effects, shaders, api, now, width, height]
+{
+    foreach [effects -> effect] do
+    {
+        let entry = null;
+        if [effect.kind == "explosion"] do
+        {
+            entry = shaders.explosion;
+        }
+        else
+        {
+            entry = shaders.impact;
+        }
+        if [entry != null and entry.program != 0] do
+        {
+            [effect, entry, api, now, width, height] draw_effect;
+        }
+    }
+    [api.use, [0]] glfw::call_gl;
+}
+
+//
+//!\brief Returns the five pixel rows of one character of the HUD font.
+//
+f::glyph_rows [character]
+{
+    let characters = "FACEGMNOPRSTVW0123456789HIDQULBXZ>J.";
+    let rows = [
+        [[1, 1, 1, 1, 1], [1, 0, 0, 0, 0], [1, 1, 1, 1, 0], [1, 0, 0, 0, 0], [1, 0, 0, 0, 0]],
+        [[0, 1, 1, 1, 0], [1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [1, 1, 1, 1, 1], [1, 0, 0, 0, 1]],
+        [[0, 1, 1, 1, 1], [1, 0, 0, 0, 0], [1, 0, 0, 0, 0], [1, 0, 0, 0, 0], [0, 1, 1, 1, 1]],
+        [[1, 1, 1, 1, 1], [1, 0, 0, 0, 0], [1, 1, 1, 1, 0], [1, 0, 0, 0, 0], [1, 1, 1, 1, 1]],
+        [[0, 1, 1, 1, 0], [1, 0, 0, 0, 0], [1, 0, 1, 1, 1], [1, 0, 0, 0, 1], [0, 1, 1, 1, 0]],
+        [[1, 0, 0, 0, 1], [1, 1, 0, 1, 1], [1, 0, 1, 0, 1], [1, 0, 0, 0, 1], [1, 0, 0, 0, 1]],
+        [[1, 0, 0, 0, 1], [1, 1, 0, 0, 1], [1, 0, 1, 0, 1], [1, 0, 0, 1, 1], [1, 0, 0, 0, 1]],
+        [[0, 1, 1, 1, 0], [1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [0, 1, 1, 1, 0]],
+        [[1, 1, 1, 1, 0], [1, 0, 0, 0, 1], [1, 1, 1, 1, 0], [1, 0, 0, 0, 0], [1, 0, 0, 0, 0]],
+        [[1, 1, 1, 1, 0], [1, 0, 0, 0, 1], [1, 1, 1, 1, 0], [1, 0, 0, 1, 0], [1, 0, 0, 0, 1]],
+        [[0, 1, 1, 1, 1], [1, 0, 0, 0, 0], [0, 1, 1, 1, 0], [0, 0, 0, 0, 1], [1, 1, 1, 1, 0]],
+        [[1, 1, 1, 1, 1], [0, 0, 1, 0, 0], [0, 0, 1, 0, 0], [0, 0, 1, 0, 0], [0, 0, 1, 0, 0]],
+        [[1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [0, 1, 0, 1, 0], [0, 0, 1, 0, 0]],
+        [[1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [1, 0, 1, 0, 1], [1, 1, 0, 1, 1], [1, 0, 0, 0, 1]],
+        [[0, 1, 1, 1, 0], [1, 0, 0, 1, 1], [1, 0, 1, 0, 1], [1, 1, 0, 0, 1], [0, 1, 1, 1, 0]],
+        [[0, 0, 1, 0, 0], [0, 1, 1, 0, 0], [0, 0, 1, 0, 0], [0, 0, 1, 0, 0], [0, 1, 1, 1, 0]],
+        [[1, 1, 1, 1, 0], [0, 0, 0, 0, 1], [0, 1, 1, 1, 0], [1, 0, 0, 0, 0], [1, 1, 1, 1, 1]],
+        [[1, 1, 1, 1, 0], [0, 0, 0, 0, 1], [0, 1, 1, 1, 0], [0, 0, 0, 0, 1], [1, 1, 1, 1, 0]],
+        [[1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [1, 1, 1, 1, 1], [0, 0, 0, 0, 1], [0, 0, 0, 0, 1]],
+        [[1, 1, 1, 1, 1], [1, 0, 0, 0, 0], [1, 1, 1, 1, 0], [0, 0, 0, 0, 1], [1, 1, 1, 1, 0]],
+        [[0, 1, 1, 1, 0], [1, 0, 0, 0, 0], [1, 1, 1, 1, 0], [1, 0, 0, 0, 1], [0, 1, 1, 1, 0]],
+        [[1, 1, 1, 1, 1], [0, 0, 0, 0, 1], [0, 0, 0, 1, 0], [0, 0, 1, 0, 0], [0, 0, 1, 0, 0]],
+        [[0, 1, 1, 1, 0], [1, 0, 0, 0, 1], [0, 1, 1, 1, 0], [1, 0, 0, 0, 1], [0, 1, 1, 1, 0]],
+        [[0, 1, 1, 1, 0], [1, 0, 0, 0, 1], [0, 1, 1, 1, 1], [0, 0, 0, 0, 1], [0, 1, 1, 1, 0]],
+        [[1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [1, 1, 1, 1, 1], [1, 0, 0, 0, 1], [1, 0, 0, 0, 1]],
+        [[1, 1, 1, 1, 1], [0, 0, 1, 0, 0], [0, 0, 1, 0, 0], [0, 0, 1, 0, 0], [1, 1, 1, 1, 1]],
+        [[1, 1, 1, 1, 0], [1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [1, 1, 1, 1, 0]],
+        [[0, 1, 1, 1, 0], [1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [1, 0, 0, 1, 0], [0, 1, 1, 0, 1]],
+        [[1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [1, 0, 0, 0, 1], [0, 1, 1, 1, 0]],
+        [[1, 0, 0, 0, 0], [1, 0, 0, 0, 0], [1, 0, 0, 0, 0], [1, 0, 0, 0, 0], [1, 1, 1, 1, 1]],
+        [[1, 1, 1, 1, 0], [1, 0, 0, 0, 1], [1, 1, 1, 1, 0], [1, 0, 0, 0, 1], [1, 1, 1, 1, 0]],
+        [[1, 0, 0, 0, 1], [0, 1, 0, 1, 0], [0, 0, 1, 0, 0], [0, 1, 0, 1, 0], [1, 0, 0, 0, 1]],
+        [[1, 1, 1, 1, 1], [0, 0, 0, 1, 0], [0, 0, 1, 0, 0], [0, 1, 0, 0, 0], [1, 1, 1, 1, 1]],
+        [[1, 0, 0, 0, 0], [0, 1, 0, 0, 0], [0, 0, 1, 0, 0], [0, 1, 0, 0, 0], [1, 0, 0, 0, 0]],
+        [[0, 0, 1, 1, 1], [0, 0, 0, 1, 0], [0, 0, 0, 1, 0], [1, 0, 0, 1, 0], [0, 1, 1, 0, 0]],
+        [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 1, 0, 0]]
+    ];
+    for [index in 0 .. characters:size - 1] do
+    {
+        let candidate = [characters, index, index + 1] string::slice;
+        if [candidate == character] do
+        {
+            ret rows[index];
+        }
+    }
+    ret [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]];
+}
+
+//
+//!\brief Draws a string as block glyphs with the top-left corner at (x, y).
+//
+f::draw_text [text, x, y, scale, width, height]
+{
+    const gl_quads = 0x0007;
+
+    [gl_quads] gl::begin;
+    for [char_index in 0 .. text:size - 1] do
+    {
+        let character = [text, char_index, char_index + 1] string::slice;
+        let rows = [character] glyph_rows;
+        let glyph_x = x + char_index * 6 * scale;
+        for [row_index in 0 .. 4] do
+        {
+            let row = rows[row_index];
+            for [col_index in 0 .. 4] do
+            {
+                if [row[col_index] == 1] do
+                {
+                    let px = glyph_x + col_index * scale;
+                    let py = y - (row_index + 1) * scale;
+                    let ndc_x0 = [px, width] to_ndc;
+                    let ndc_x1 = [(px + scale) * 1.0, width] to_ndc;
+                    let ndc_y0 = [py, height] to_ndc;
+                    let ndc_y1 = [(py + scale) * 1.0, height] to_ndc;
+
+                    [ndc_x0, ndc_y0, 0.0] gl::vertex;
+                    [ndc_x1, ndc_y0, 0.0] gl::vertex;
+                    [ndc_x1, ndc_y1, 0.0] gl::vertex;
+                    [ndc_x0, ndc_y1, 0.0] gl::vertex;
+                }
+            }
+        }
+    }
+    [] gl::end;
+}
+
+//
+//!\brief Draws the logo texture centred near the top of the window at 4:1 aspect.
+//!\param texture - The uploaded logo texture name.
+//!\param api - The shader API used to switch blend mode for the alpha pass.
+//
+f::draw_logo [texture, width, height, api]
+{
+    const gl_texture_2d = 0x0DE1;
+    const gl_quads = 0x0007;
+    const gl_blending = 0x0BE2;
+    const gl_src_alpha = 0x0302;
+    const gl_one_minus_src_alpha = 0x0303;
+    const gl_one = 0x0001;
+
+    // the logo is a 4:1 strip; size it to half the window width
+    let logo_width = width * 0.50;
+    let logo_height = logo_width / 4.0;
+    let x0 = (width - logo_width) / 2.0;
+    let y_top = height * 0.85 + logo_height / 2.0;
+    if [y_top > height * 0.97] do
+    {
+        y_top = height * 0.97;
+    }
+    let y_bottom = y_top - logo_height;
+
+    // the logo carries alpha, so blend normally for this quad even though the
+    // rest of the field uses additive blending
+    [api.blend_func, [gl_src_alpha, gl_one_minus_src_alpha]] glfw::call_gl;
+    [gl_texture_2d, texture] gl::bind_texture;
+    [gl_texture_2d] gl::enable;
+    [1.0, 1.0, 1.0] gl::colour;
+    [gl_quads] gl::begin;
+    // the first uploaded row is the image top, so t=0 maps to the top edge
+    [0.0, 0.0] gl::tex_coord_2f;
+    [[x0, width] to_ndc, [y_top, height] to_ndc, 0.0] gl::vertex;
+    [1.0, 0.0] gl::tex_coord_2f;
+    [[x0 + logo_width, width] to_ndc, [y_top, height] to_ndc, 0.0] gl::vertex;
+    [1.0, 1.0] gl::tex_coord_2f;
+    [[x0 + logo_width, width] to_ndc, [y_bottom, height] to_ndc, 0.0] gl::vertex;
+    [0.0, 1.0] gl::tex_coord_2f;
+    [[x0, width] to_ndc, [y_bottom, height] to_ndc, 0.0] gl::vertex;
+    [] gl::end;
+    [gl_texture_2d] gl::disable;
+    [api.blend_func, [gl_one, gl_one]] glfw::call_gl;
+}
+
+//
+//!\brief Draws one jagged rock as a rotating loop, repeating across wrapped edges.
+//!\param entry - The asteroid shader entry, or null to fall back to a flat colour.
+//!\param api - The shader API used to set the per-rock uniforms.
+//
+f::draw_rock [rock, elapsed, width, height, entry, api]
+{
+    const gl_triangle_fan = 0x0006;
+
+    let radius = [rock.size] sim::rock_radius;
+    let rotation = rock.spin * elapsed;
+    let x_offsets = [rock.x, 0.0, width, radius + 8.0] wrap_offsets;
+    let y_offsets = [rock.y, 0.0, height, radius + 8.0] wrap_offsets;
+    let shape = rock.shape;
+
+    if [entry != null and entry.program != 0] do
+    {
+        [api.use, [entry.program]] glfw::call_gl;
+        // base tones keep the rock types readable under the surface lighting
+        if [rock.type == 1] do
+        {
+            // ice reads pale blue, and a cracked ice rock is nearly white
+            if [rock.cracked == 1] do
+            {
+                [api.uniform_vec3, [entry.tint, 0.72, 0.80, 0.90]] glfw::call_gl;
+            }
+            else
+            {
+                [api.uniform_vec3, [entry.tint, 0.40, 0.60, 0.80]] glfw::call_gl;
+            }
+        }
+        else if [rock.type == 2] do
+        {
+            // metal gets a warm bronze shine so it stands out from the rock
+            [api.uniform_vec3, [entry.tint, 0.62, 0.52, 0.32]] glfw::call_gl;
+        }
+        else if [rock.size == 3] do
+        {
+            [api.uniform_vec3, [entry.tint, 0.40, 0.42, 0.50]] glfw::call_gl;
+        }
+        else if [rock.size == 2] do
+        {
+            [api.uniform_vec3, [entry.tint, 0.50, 0.48, 0.45]] glfw::call_gl;
+        }
+        else
+        {
+            [api.uniform_vec3, [entry.tint, 0.60, 0.58, 0.53]] glfw::call_gl;
+        }
+        [api.uniform_float, [entry.radius, radius]] glfw::call_gl;
+        [api.uniform_float, [entry.rotation, rotation]] glfw::call_gl;
+        [api.uniform_float, [entry.seed, rock.noise]] glfw::call_gl;
+        [api.uniform_float, [entry.material, rock.type * 1.0]] glfw::call_gl;
+    }
+    else
+    {
+        [rock_colour] set_colour;
+    }
+
+    foreach [x_offsets -> dx] do
+    {
+        foreach [y_offsets -> dy] do
+        {
+            let base_x = rock.x + dx;
+            let base_y = rock.y + dy;
+            let centre_ndc_x = [base_x, width] to_ndc;
+            let centre_ndc_y = [base_y, height] to_ndc;
+            if [entry != null and entry.program != 0] do
+            {
+                [api.uniform_vec2, [entry.centre, base_x, base_y]] glfw::call_gl;
+            }
+            [gl_triangle_fan] gl::begin;
+            // the fan starts at the rock's centre so the body is filled
+            [centre_ndc_x, centre_ndc_y, 0.0] gl::vertex;
+            let first_ndc_x = 0.0;
+            let first_ndc_y = 0.0;
+            for [index in 0 .. 11] do
+            {
+                let vertex_angle = index * 0.5235988 + rotation;
+                let reach = radius * shape[index];
+                let vertex_x = base_x + [vertex_angle] math::cos * reach;
+                let vertex_y = base_y + [vertex_angle] math::sin * reach;
+                let ndc_x = [vertex_x, width] to_ndc;
+                let ndc_y = [vertex_y, height] to_ndc;
+                if [index == 0] do
+                {
+                    first_ndc_x = ndc_x;
+                    first_ndc_y = ndc_y;
+                }
+                [ndc_x, ndc_y, 0.0] gl::vertex;
+            }
+            // a triangle fan does not wrap around; repeat the first vertex so
+            // the wedge between the last and first vertices is filled too
+            [first_ndc_x, first_ndc_y, 0.0] gl::vertex;
+            [] gl::end;
+        }
+    }
+}
+
+//
+//!\brief Draws the player ship, flashing red after damage and trailing a flame.
+//
+f::draw_ship [ship, elapsed, damaged, width, height]
+{
+    const gl_line_loop = 0x0002;
+    const gl_lines = 0x0001;
+    let cos_angle = [ship.angle] math::cos;
+    let sin_angle = [ship.angle] math::sin;
+    let rear_angle_a = ship.angle + 2.3561945;
+    let rear_angle_b = ship.angle - 2.3561945;
+    let nose_x = ship.x + cos_angle * 18.0;
+    let nose_y = ship.y + sin_angle * 18.0;
+    let rear_ax = ship.x + [rear_angle_a] math::cos * 13.0;
+    let rear_ay = ship.y + [rear_angle_a] math::sin * 13.0;
+    let rear_bx = ship.x + [rear_angle_b] math::cos * 13.0;
+    let rear_by = ship.y + [rear_angle_b] math::sin * 13.0;
+    let hull = hull_colour;
+    if [damaged and [elapsed * 38.0] math::sin > 0.0] do
+    {
+        hull = mine_colour;
+    }
+    [hull] set_colour;
+    [gl_line_loop] gl::begin;
+    [[nose_x, width] to_ndc, [nose_y, height] to_ndc, 0.0] gl::vertex;
+    [[rear_ax, width] to_ndc, [rear_ay, height] to_ndc, 0.0] gl::vertex;
+    [[rear_bx, width] to_ndc, [rear_by, height] to_ndc, 0.0] gl::vertex;
+    [] gl::end;
+    if [ship.thrusting > 0] do
+    {
+        let flame = 14.0 + [elapsed * 47.0] math::sin * 6.0;
+        let tail_x = ship.x - cos_angle * flame;
+        let tail_y = ship.y - sin_angle * flame;
+        [flame_colour] set_colour;
+        [gl_lines] gl::begin;
+        [[rear_ax, width] to_ndc, [rear_ay, height] to_ndc, 0.0] gl::vertex;
+        [[tail_x, width] to_ndc, [tail_y, height] to_ndc, 0.0] gl::vertex;
+        [[rear_bx, width] to_ndc, [rear_by, height] to_ndc, 0.0] gl::vertex;
+        [[tail_x, width] to_ndc, [tail_y, height] to_ndc, 0.0] gl::vertex;
+        [] gl::end;
+    }
+}
+
+//
+//!\brief Draws every live shot as a small batched quad, tinting missiles warmer.
+//
+f::draw_shots [shots, elapsed, width, height]
+{
+    const gl_quads = 0x0007;
+    if [shots:size == 0] do
+    {
+        ret;
+    }
+    [shot_colour] set_colour;
+    [gl_quads] gl::begin;
+    foreach [shots -> shot] do
+    {
+        if [shot.kind == "shot"] do
+        {
+            let ndc_x = [shot.x, width] to_ndc;
+            let ndc_y = [shot.y, height] to_ndc;
+            let half_x = 6.0 / width;
+            let half_y = 6.0 / height;
+            [ndc_x - half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y + half_y, 0.0] gl::vertex;
+            [ndc_x - half_x, ndc_y + half_y, 0.0] gl::vertex;
+        }
+    }
+    [] gl::end;
+    [missile_colour] set_colour;
+    [gl_quads] gl::begin;
+    foreach [shots -> shot] do
+    {
+        if [shot.kind == "missile"] do
+        {
+            let ndc_x = [shot.x, width] to_ndc;
+            let ndc_y = [shot.y, height] to_ndc;
+            let half_x = 8.0 / width;
+            let half_y = 8.0 / height;
+            [ndc_x - half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y + half_y, 0.0] gl::vertex;
+            [ndc_x - half_x, ndc_y + half_y, 0.0] gl::vertex;
+        }
+    }
+    [] gl::end;
+    [spread_colour] set_colour;
+    [gl_quads] gl::begin;
+    foreach [shots -> shot] do
+    {
+        if [shot.kind == "spread"] do
+        {
+            let ndc_x = [shot.x, width] to_ndc;
+            let ndc_y = [shot.y, height] to_ndc;
+            let half_x = 4.0 / width;
+            let half_y = 4.0 / height;
+            [ndc_x - half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y + half_y, 0.0] gl::vertex;
+            [ndc_x - half_x, ndc_y + half_y, 0.0] gl::vertex;
+        }
+    }
+    [] gl::end;
+    [pellet_colour] set_colour;
+    [gl_quads] gl::begin;
+    foreach [shots -> shot] do
+    {
+        if [shot.kind == "pellet"] do
+        {
+            let ndc_x = [shot.x, width] to_ndc;
+            let ndc_y = [shot.y, height] to_ndc;
+            let half_x = 3.0 / width;
+            let half_y = 3.0 / height;
+            [ndc_x - half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y + half_y, 0.0] gl::vertex;
+            [ndc_x - half_x, ndc_y + half_y, 0.0] gl::vertex;
+        }
+    }
+    [] gl::end;
+    [bomb_colour] set_colour;
+    [gl_quads] gl::begin;
+    foreach [shots -> shot] do
+    {
+        if [shot.kind == "bomb"] do
+        {
+            let ndc_x = [shot.x, width] to_ndc;
+            let ndc_y = [shot.y, height] to_ndc;
+            let half_x = 7.0 / width;
+            let half_y = 7.0 / height;
+            [ndc_x - half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y + half_y, 0.0] gl::vertex;
+            [ndc_x - half_x, ndc_y + half_y, 0.0] gl::vertex;
+        }
+    }
+    [] gl::end;
+    // the gravity bomb pulses as its well charges
+    [gravity_colour] set_colour;
+    [gl_quads] gl::begin;
+    foreach [shots -> shot] do
+    {
+        if [shot.kind == "gravity"] do
+        {
+            let pulse = 8.0 + [[elapsed * 8.0] math::sin] * 4.0;
+            let ndc_x = [shot.x, width] to_ndc;
+            let ndc_y = [shot.y, height] to_ndc;
+            let half_x = pulse / width;
+            let half_y = pulse / height;
+            [ndc_x - half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y - half_y, 0.0] gl::vertex;
+            [ndc_x + half_x, ndc_y + half_y, 0.0] gl::vertex;
+            [ndc_x - half_x, ndc_y + half_y, 0.0] gl::vertex;
+        }
+    }
+    [] gl::end;
+}
+
+//
+//!\brief Draws one bonus drop as a pulsing diamond that blinks near expiry.
+//
+f::draw_drop [drop, elapsed, width, height]
+{
+    const gl_line_loop = 0x0002;
+    const drop_lifetime = 14.0;
+    // blink quickly during the final three seconds before expiry
+    if [elapsed - drop.born > drop_lifetime - 3.0] do
+    {
+        if [[(elapsed - drop.born) * 6.0] math::sin < 0.0] do
+        {
+            ret;
+        }
+    }
+    let pulse = 11.0 + [elapsed * 5.0] math::sin * 3.0;
+    let tint = missile_colour;
+    let marker = "";
+    if [drop.kind == "health"] do
+    {
+        tint = health_colour;
+        marker = "H";
+    }
+    else if [drop.kind == "health_boost"] do
+    {
+        tint = health_boost_colour;
+        marker = "B";
+    }
+    else if [drop.kind == "shield"] do
+    {
+        tint = shield_fx_colour;
+    }
+    else if [drop.kind == "laser"] do
+    {
+        tint = laser_colour;
+    }
+    else if [drop.kind == "spread"] do
+    {
+        tint = spread_colour;
+    }
+    else if [drop.kind == "bomb"] do
+    {
+        tint = bomb_colour;
+    }
+    else if [drop.kind == "gravity"] do
+    {
+        tint = gravity_colour;
+    }
+    else if [drop.kind == "boost"] do
+    {
+        tint = boost_colour;
+    }
+    [tint] set_colour;
+    [gl_line_loop] gl::begin;
+    [[drop.x, width] to_ndc, [(drop.y + pulse), height] to_ndc, 0.0] gl::vertex;
+    [[(drop.x + pulse * 0.7), width] to_ndc, [drop.y, height] to_ndc, 0.0] gl::vertex;
+    [[drop.x, width] to_ndc, [(drop.y - pulse), height] to_ndc, 0.0] gl::vertex;
+    [[(drop.x - pulse * 0.7), width] to_ndc, [drop.y, height] to_ndc, 0.0] gl::vertex;
+    [] gl::end;
+    if [marker != ""] do
+    {
+        [marker, drop.x - 3.0, drop.y + 3.0, 1, width, height] draw_text;
+    }
+}
+
+//
+//!\brief Draws the continuous laser beam as a thin quad from the ship's nose.
+//
+f::draw_beam [ship, length, width, height]
+{
+    const gl_quads = 0x0007;
+    const dir_x = [ship.angle] math::cos;
+    const dir_y = [ship.angle] math::sin;
+    const perp_x = 0.0 - dir_y;
+    const perp_y = dir_x;
+    const half = 1.5;
+    const start_x = ship.x + dir_x * 18.0;
+    const start_y = ship.y + dir_y * 18.0;
+    const end_x = start_x + dir_x * length;
+    const end_y = start_y + dir_y * length;
+    [laser_colour] set_colour;
+    [gl_quads] gl::begin;
+    [[start_x + perp_x * half, width] to_ndc, [start_y + perp_y * half, height] to_ndc, 0.0] gl::vertex;
+    [[end_x + perp_x * half, width] to_ndc, [end_y + perp_y * half, height] to_ndc, 0.0] gl::vertex;
+    [[end_x - perp_x * half, width] to_ndc, [end_y - perp_y * half, height] to_ndc, 0.0] gl::vertex;
+    [[start_x - perp_x * half, width] to_ndc, [start_y - perp_y * half, height] to_ndc, 0.0] gl::vertex;
+    [] gl::end;
+}
+
+//
+//!\brief Draws a pulsing octagonal shield ring around the ship while protected.
+//
+f::draw_shield_ring [ship, elapsed, width, height]
+{
+    const gl_line_loop = 0x0002;
+    const ring_radius = 24.0 + [elapsed * 6.0] math::sin * 3.0;
+    [shield_fx_colour] set_colour;
+    [gl_line_loop] gl::begin;
+    for [vertex_index in 0 .. 7] do
+    {
+        let angle = vertex_index * 0.7853982;
+        let px = ship.x + [angle] math::cos * ring_radius;
+        let py = ship.y + [angle] math::sin * ring_radius;
+        [[px, width] to_ndc, [py, height] to_ndc, 0.0] gl::vertex;
+    }
+    [] gl::end;
+}
+
+//
+//!\brief Draws each spiky space mine as a rotating eight-point star.
+//
+f::draw_mines [mines, elapsed, width, height]
+{
+    const gl_line_loop = 0x0002;
+    const spike_angle = 0.3926991;
+    [mine_colour] set_colour;
+    foreach [mines -> mine] do
+    {
+        let spin = elapsed * 1.5;
+        [gl_line_loop] gl::begin;
+        for [vertex_index in 0 .. 15] do
+        {
+            // even vertices reach the spike tips, odd vertices the inner web
+            let parity = vertex_index - (vertex_index / 2) * 2;
+            let radius = 6.0;
+            if [parity == 1] do
+            {
+                radius = 14.0;
+            }
+            let angle = vertex_index * spike_angle + spin;
+            let px = mine.x + [angle] math::cos * radius;
+            let py = mine.y + [angle] math::sin * radius;
+            [[px, width] to_ndc, [py, height] to_ndc, 0.0] gl::vertex;
+        }
+        [] gl::end;
+    }
+}
+
+//
+//!\brief Draws a filled HUD rectangle in framebuffer pixels.
+//
+f::draw_hud_rect [x0, y0, x1, y1, width, height]
+{
+    const gl_quads = 0x0007;
+    let left = [x0, width] to_ndc;
+    let right = [x1, width] to_ndc;
+    let bottom = [y0, height] to_ndc;
+    let top = [y1, height] to_ndc;
+    [gl_quads] gl::begin;
+    [left, bottom, 0.0] gl::vertex;
+    [right, bottom, 0.0] gl::vertex;
+    [right, top, 0.0] gl::vertex;
+    [left, top, 0.0] gl::vertex;
+    [] gl::end;
+}
+
+//
+//!\brief Shows current hull health and the time left on any capacity boost.
+//
+f::draw_health [world, width, height]
+{
+    let bar_width = 180.0;
+    if [world.max_health > world.base_health] do
+    {
+        bar_width = 234.0;
+    }
+    let fraction = world.health * 1.0 / world.max_health;
+    let fill = mine_colour ~ health_colour at fraction;
+    if [world.elapsed < world.damage_ready_at] do
+    {
+        fill = mine_colour;
+    }
+
+    [menu_fill_colour] set_colour;
+    [12, 12, 12 + bar_width, 26, width, height] draw_hud_rect;
+    [fill] set_colour;
+    [14, 14, 14 + (bar_width - 4.0) * fraction, 24, width, height] draw_hud_rect;
+
+    let health_text = [world.health] string::from_value;
+    let capacity_text = [world.max_health] string::from_value;
+    let label = ["HULL ", health_text, " OF ", capacity_text] string::concat;
+    [hud_colour] set_colour;
+    [label, 12, 44, 2, width, height] draw_text;
+    if [world.max_health > world.base_health] do
+    {
+        let seconds = [world.health_boost_until - world.elapsed] math::ceil;
+        let timer = ["HULL BOOST ", [seconds] string::from_value] string::concat;
+        [health_boost_colour] set_colour;
+        [timer, 12, 64, 2, width, height] draw_text;
+    }
+}
+
+//
+//!\brief Draws the deep space background as a full-screen shader quad.
+//
+f::draw_background [entry, api, now, width, height]
+{
+    const gl_quads = 0x0007;
+    const gl_blend = 0x0BE2;
+    // the background quad paints over the cleared colour, so additive blending would double its brightness
+    [api.disable, [gl_blend]] glfw::call_gl;
+    [api.use, [entry.program]] glfw::call_gl;
+    [api.uniform_vec2, [entry.resolution, width * 1.0, height * 1.0]] glfw::call_gl;
+    [api.uniform_float, [entry.time, now]] glfw::call_gl;
+    [gl_quads] gl::begin;
+    [-1.0, -1.0, 0.0] gl::vertex;
+    [1.0, -1.0, 0.0] gl::vertex;
+    [1.0, 1.0, 0.0] gl::vertex;
+    [-1.0, 1.0, 0.0] gl::vertex;
+    [] gl::end;
+    [gl_blend] gl::enable;
+    [api.use, [0]] glfw::call_gl;
+}
+
+//
+//!\brief Clears the window and renders the whole field, the ship, and the HUD.
+//
+f::draw_frame [handle, world, effects, shaders, api, now, fps_shown]
+{
+    const gl_colour_buffer_bit = 0x00004000;
+    const gl_blending = 0x0BE2;
+    let dimensions = [handle] glfw::framebuffer_size;
+    let width = dimensions[0];
+    let height = dimensions[1];
+    if [width == 0 or height == 0] do
+    {
+        ret;
+    }
+    [0, 0, width, height] gl::viewport;
+    [gl_colour_buffer_bit] gl::clear;
+
+    if [shaders.background != null and shaders.background.program != 0] do
+    {
+        [shaders.background, api, now, width, height] draw_background;
+    }
+
+    let field_width = world.width * 1.0;
+    let field_height = world.height * 1.0;
+
+    let rocks = world.asteroids;
+    // filled rock bodies must not accumulate where wrapped copies overlap,
+    // so the rock pass writes opaque pixels instead of adding
+    if [api != null] do
+    {
+        [api.disable, [gl_blending]] glfw::call_gl;
+    }
+    foreach [rocks -> rock] do
+    {
+        [rock, world.elapsed, field_width, field_height, shaders.asteroid, api] draw_rock;
+    }
+    if [shaders.asteroid != null and shaders.asteroid.program != 0] do
+    {
+        [api.use, [0]] glfw::call_gl;
+    }
+    if [api != null] do
+    {
+        [gl_blending] gl::enable;
+    }
+
+    [world.bullets, world.elapsed, width, height] draw_shots;
+    foreach [world.drops -> drop] do
+    {
+        [drop, world.elapsed, width, height] draw_drop;
+    }
+    [world.mines, world.elapsed, width, height] draw_mines;
+    let ship = world.ship;
+    if [ship != null] do
+    {
+        [ship, world.elapsed, world.elapsed < world.damage_ready_at, field_width, field_height] draw_ship;
+        if [world.elapsed < world.shield_until] do
+        {
+            [ship, world.elapsed, width, height] draw_shield_ring;
+        }
+        if [world.laser_on > 0] do
+        {
+            [ship, world.beam_length, width, height] draw_beam;
+        }
+    }
+    [world, width, height] draw_health;
+
+    [hud_colour] set_colour;
+    let score_label = ["SCORE ", [world.score] string::from_value] string::concat;
+    [score_label, 12, height - 12, 2, width, height] draw_text;
+
+    // tint the fps readout from green towards red as the frame rate drops
+    let fps_ratio = 0.0;
+    if [fps_shown < 60] do
+    {
+        fps_ratio = (60 - fps_shown) * 1.0 / 60.0;
+    }
+    let fps_tint = fps_good_colour ~ fps_bad_colour at fps_ratio;
+    [fps_tint] set_colour;
+    let fps_label = ["FPS ", [fps_shown] string::from_value] string::concat;
+    let fps_x = width - 12 - fps_label:size * 6 * 2;
+    [fps_label, fps_x, height - 12, 2, width, height] draw_text;
+    [hud_colour] set_colour;
+    let wave_label = ["WAVE ", [world.wave] string::from_value] string::concat;
+    [wave_label, 12, height - 34, 2, width, height] draw_text;
+
+    // the blaster row is always present; the "> " marker shows the selection
+    let weapon_selected = world.weapon_selected;
+    [hud_colour] set_colour;
+    let blaster_mark = "  ";
+    if [weapon_selected == 0] do
+    {
+        blaster_mark = "> ";
+    }
+    let blaster_label = [blaster_mark, "BLASTER"] string::concat;
+    [blaster_label, 12, height - 56, 2, width, height] draw_text;
+
+    // each bonus weapon reports its remaining ammo on its own tinted HUD row
+    let ammo = [world.weapons, "missile"] sim::weapon_ammo;
+    if [ammo > 0] do
+    {
+        [missile_colour] set_colour;
+        let missile_mark = "  ";
+        if [weapon_selected == 1] do
+        {
+            missile_mark = "> ";
+        }
+        let ammo_label = [missile_mark, "MISSILE ", [ammo] string::from_value] string::concat;
+        [ammo_label, 12, height - 78, 2, width, height] draw_text;
+    }
+    let laser_ammo = [world.weapons, "laser"] sim::weapon_ammo;
+    if [laser_ammo > 0] do
+    {
+        [laser_colour] set_colour;
+        let laser_mark = "  ";
+        if [weapon_selected == 2] do
+        {
+            laser_mark = "> ";
+        }
+        let laser_label = [laser_mark, "LASER ", [laser_ammo] string::from_value] string::concat;
+        [laser_label, 12, height - 100, 2, width, height] draw_text;
+    }
+    let spread_ammo = [world.weapons, "spread"] sim::weapon_ammo;
+    if [spread_ammo > 0] do
+    {
+        [spread_colour] set_colour;
+        let spread_mark = "  ";
+        if [weapon_selected == 3] do
+        {
+            spread_mark = "> ";
+        }
+        let spread_label = [spread_mark, "SPREAD ", [spread_ammo] string::from_value] string::concat;
+        [spread_label, 12, height - 122, 2, width, height] draw_text;
+    }
+    let bomb_ammo = [world.weapons, "bomb"] sim::weapon_ammo;
+    if [bomb_ammo > 0] do
+    {
+        [bomb_colour] set_colour;
+        let bomb_mark = "  ";
+        if [weapon_selected == 4] do
+        {
+            bomb_mark = "> ";
+        }
+        let bomb_label = [bomb_mark, "BOMB ", [bomb_ammo] string::from_value] string::concat;
+        [bomb_label, 12, height - 144, 2, width, height] draw_text;
+    }
+    let gravity_ammo = [world.weapons, "gravity"] sim::weapon_ammo;
+    if [gravity_ammo > 0] do
+    {
+        [gravity_colour] set_colour;
+        let gravity_mark = "  ";
+        if [weapon_selected == 5] do
+        {
+            gravity_mark = "> ";
+        }
+        let gravity_label = [gravity_mark, "GRAVITY ", [gravity_ammo] string::from_value] string::concat;
+        [gravity_label, 12, height - 166, 2, width, height] draw_text;
+    }
+    let shield_left = [world.shield_until - world.elapsed] math::ceil;
+    if [shield_left > 0] do
+    {
+        [shield_fx_colour] set_colour;
+        let shield_label = ["SHIELD ", [shield_left] string::from_value] string::concat;
+        [shield_label, 12, height - 188, 2, width, height] draw_text;
+    }
+    if [world.boost_owned > 0] do
+    {
+        // the charge fills a three second window; show it as a percentage
+        [boost_colour] set_colour;
+        let boost_pct = [world.boost_charge * 33.3333] math::ceil;
+        let boost_label = ["BOOST ", [boost_pct] string::from_value] string::concat;
+        [boost_label, 12, height - 210, 2, width, height] draw_text;
+    }
+
+    if [world.status == "gameover"] do
+    {
+        let message = "GAME OVER";
+        let hint = "PRESS ENTER TO RESTART";
+        let menu_hint = "ESC RETURNS TO MENU";
+        let message_x = (width - message:size * 6 * 3) / 2;
+        [message, message_x, height / 2 + 26, 3, width, height] draw_text;
+        let hint_x = (width - hint:size * 6 * 2) / 2;
+        [hint, hint_x, height / 2 - 20, 2, width, height] draw_text;
+        let menu_hint_x = (width - menu_hint:size * 6 * 2) / 2;
+        [menu_hint, menu_hint_x, height / 2 - 44, 2, width, height] draw_text;
+    }
+
+    if [api:type != "none"] do
+    {
+        [effects, shaders, api, now, width, height] draw_effects;
+    }
+
+    [handle] glfw::swap;
+}
+
+//
+//!\brief Converts the cursor position from top-left window pixels into bottom-up framebuffer pixels.
+//
+f::cursor_pixels [handle]
+{
+    let fb = [handle] glfw::framebuffer_size;
+    let win = [handle] glfw::window_size;
+    let cursor = [handle] glfw::cursor_pos;
+    if [win[0] == 0 or win[1] == 0] do
+    {
+        ret [0, 0];
+    }
+    let scale_x = fb[0] * 1.0 / win[0];
+    let scale_y = fb[1] * 1.0 / win[1];
+    ret [cursor[0] * scale_x, fb[1] - cursor[1] * scale_y];
+}
+
+//
+//!\brief Draws one clickable menu button and highlights it while the cursor hovers inside.
+//
+f::draw_button [label, centre_x, centre_y, box_width, box_height, hovered, width, height]
+{
+    const gl_quads = 0x0007;
+    let fill = menu_fill_colour;
+    if [hovered] do
+    {
+        fill = menu_hover_colour;
+    }
+    [fill] set_colour;
+    let ndc_x0 = [centre_x - box_width / 2, width] to_ndc;
+    let ndc_x1 = [centre_x + box_width / 2, width] to_ndc;
+    let ndc_y0 = [centre_y - box_height / 2, height] to_ndc;
+    let ndc_y1 = [centre_y + box_height / 2, height] to_ndc;
+    [gl_quads] gl::begin;
+    [ndc_x0, ndc_y0, 0.0] gl::vertex;
+    [ndc_x1, ndc_y0, 0.0] gl::vertex;
+    [ndc_x1, ndc_y1, 0.0] gl::vertex;
+    [ndc_x0, ndc_y1, 0.0] gl::vertex;
+    [] gl::end;
+    [hud_colour] set_colour;
+    let text_x = (width - label:size * 6 * 2) / 2;
+    let text_y = centre_y + 5;
+    [label, text_x, text_y, 2, width, height] draw_text;
+}
+
+//
+//!\brief Sleeps for the remainder of the frame so the loop stays near the refresh rate.
+//
+f::pace_frame [frame_start]
+{
+    let idle = frame_budget - ([] glfw::time - frame_start);
+    if [idle > 0.0] do
+    {
+        // sys::usleep accepts an int or a float internally, so the idle time
+        // can be handed over in microseconds without an integer round trip
+        [idle * 1000000.0] sys::usleep;
+    }
+}
+
+//
+//!\brief Draws the start menu and waits for a click, returning "new", "scores", "quit", or null.
+//
+f::run_menu [handle, shaders, api, logo]
+{
+    const esc_key = 256;
+    const left_mouse = 0;
+    const gl_colour_buffer_bit = 0x00004000;
+    let mouse_prev = false;
+    let esc_prev = false;
+    // ignore ESC briefly so the keypress that opened the menu does not
+    // immediately dismiss it while the key is still held
+    let opened_at = [] glfw::time;
+    while [[handle] glfw::poll] do
+    {
+        let frame_start = [] glfw::time;
+        let dimensions = [handle] glfw::framebuffer_size;
+        let width = dimensions[0];
+        let height = dimensions[1];
+        if [width == 0 or height == 0] do
+        {
+            ret null;
+        }
+        [0, 0, width, height] gl::viewport;
+        [gl_colour_buffer_bit] gl::clear;
+
+        let now = [] glfw::time;
+        if [shaders.background != null and shaders.background.program != 0] do
+        {
+            [shaders.background, api, now, width, height] draw_background;
+        }
+
+        if [logo != 0] do
+        {
+            [logo, width, height, api] draw_logo;
+        }
+        else
+        {
+            [hud_colour] set_colour;
+            let title = "FRACTUROIDS";
+            let title_x = (width - title:size * 6 * 4) / 2;
+            [title, title_x, height * 0.82, 4, width, height] draw_text;
+        }
+
+        // a one-line control reminder; every character here exists in the font
+        let hint = "ARROWS WASD MOVE SPACE FIRE F WEAPON";
+        let hint_x = (width - hint:size * 6 * 2) / 2;
+        [shield_colour] set_colour;
+        [hint, hint_x, height * 0.30, 2, width, height] draw_text;
+
+        let credits = "CREDITS  COLIN J.D. STEWART";
+        let credits_x = (width - credits:size * 6 * 2) / 2;
+        [credits, credits_x, height * 0.30 - 22, 2, width, height] draw_text;
+
+        let labels = ["NEW GAME", "HIGH SCORE", "QUIT"];
+        let cursor = [handle] cursor_pixels;
+        let mouse_now = [handle, left_mouse] glfw::mouse_held;
+        let clicked = false;
+        if [mouse_now] do
+        {
+            if [!mouse_prev] do
+            {
+                clicked = true;
+            }
+        }
+        mouse_prev = mouse_now;
+
+        let box_width = width * 0.30;
+        let box_height = height * 0.085;
+        let spacing = height * 0.115;
+        let choice = null;
+        for [index in 0 .. labels:size - 1] do
+        {
+            let label = labels[index];
+            let centre_y = height * 0.62 - index * spacing;
+            let x0 = width / 2 - box_width / 2;
+            let x1 = width / 2 + box_width / 2;
+            let y0 = centre_y - box_height / 2;
+            let y1 = centre_y + box_height / 2;
+            // nested ifs avoid the boolean 'and' operator, which crashes the VM
+            // when mixed with call results
+            let hovered = false;
+            if [cursor[0] > x0] do
+            {
+                if [cursor[0] < x1] do
+                {
+                    if [cursor[1] > y0] do
+                    {
+                        if [cursor[1] < y1] do
+                        {
+                            hovered = true;
+                        }
+                    }
+                }
+            }
+            [label, width / 2, centre_y, box_width, box_height, hovered, width, height] draw_button;
+            if [clicked] do
+            {
+                if [hovered] do
+                {
+                    if [index == 0] do
+                    {
+                        choice = "new";
+                    }
+                    if [index == 1] do
+                    {
+                        choice = "scores";
+                    }
+                    if [index == 2] do
+                    {
+                        choice = "quit";
+                    }
+                }
+            }
+        }
+        if [choice != null] do
+        {
+            ret choice;
+        }
+        // only a fresh ESC press quits, so holding the key that dismissed the
+        // high-score screen cannot also dismiss the menu it returns to
+        let esc_now = [handle, esc_key] glfw::key_held;
+        let esc_pressed = false;
+        if [esc_now] do
+        {
+            if [!esc_prev] do
+            {
+                esc_pressed = true;
+            }
+        }
+        esc_prev = esc_now;
+        if [esc_pressed] do
+        {
+            if [now - opened_at >= 0.35] do
+            {
+                ret "quit";
+            }
+        }
+        [handle] glfw::swap;
+        [frame_start] pace_frame;
+    }
+    ret null;
+}
+
+//
+//!\brief Draws the high-score screen and returns "menu", or null when the window closes.
+//
+f::run_scores [handle, high_score, shaders, api]
+{
+    const esc_key = 256;
+    const gl_colour_buffer_bit = 0x00004000;
+    while [[handle] glfw::poll] do
+    {
+        let frame_start = [] glfw::time;
+        let dimensions = [handle] glfw::framebuffer_size;
+        let width = dimensions[0];
+        let height = dimensions[1];
+        if [width == 0 or height == 0] do
+        {
+            ret null;
+        }
+        if [[handle, esc_key] glfw::key_held] do
+        {
+            ret "menu";
+        }
+        [0, 0, width, height] gl::viewport;
+        [gl_colour_buffer_bit] gl::clear;
+
+        let now = [] glfw::time;
+        if [shaders.background != null and shaders.background.program != 0] do
+        {
+            [shaders.background, api, now, width, height] draw_background;
+        }
+
+        [hud_colour] set_colour;
+        let title = "HIGH SCORE";
+        let title_x = (width - title:size * 6 * 3) / 2;
+        [title, title_x, height * 0.70, 3, width, height] draw_text;
+        let score = [high_score.value] string::from_value;
+        let score_x = (width - score:size * 6 * 4) / 2;
+        [score, score_x, height * 0.52, 4, width, height] draw_text;
+        let hint = "PRESS ESC TO RETURN";
+        let hint_x = (width - hint:size * 6 * 2) / 2;
+        [hint, hint_x, height * 0.30, 2, width, height] draw_text;
+        [handle] glfw::swap;
+        [frame_start] pace_frame;
+    }
+    ret null;
+}
+
+//
+//!\brief Runs the fixed-step simulation loop and renders one frame per refresh.
+//!\returns "menu" when ESC ends the run, or null when the window closes.
+//
+f::run_game [handle, world, shaders, api, high_score]
+{
+    const step_size = 0.025;
+    const esc_key = 256;
+    const enter_key = 257;
+    const left_key = 263;
+    const right_key = 262;
+    const up_key = 264;
+    const space_key = 32;
+    const a_key = 65;
+    const d_key = 68;
+    const w_key = 87;
+    const f_key = 70;
+    let previous = [] glfw::time;
+    let f_was_held = 0;
+    let pending = 0.0;
+    let restart_ready_at = 0.0;
+    let effects = [];
+
+    // typed state declarations pin the frame counters to integers
+    state fps_shown:int = 0;
+    state fps_count:int = 0;
+
+    let fps_window = previous;
+    while [[handle] glfw::poll] do
+    {
+        let frame_start = [] glfw::time;
+        // keep the simulation field matched to the window; otherwise a resized
+        // window leaves the world smaller than the framebuffer and squeezes
+        // everything, including the ship spawn, into one corner
+        let dimensions = [handle] glfw::framebuffer_size;
+        if [dimensions[0] != world.width or dimensions[1] != world.height] do
+        {
+            world.width = dimensions[0];
+            world.height = dimensions[1];
+        }
+
+        if [[handle, esc_key] glfw::key_held] do
+        {
+            // ESC abandons the run and returns control to the start menu
+            ret "menu";
+        }
+
+        let now = [] glfw::time;
+        let elapsed = now - previous;
+        previous = now;
+
+        // count frames per one-second window to show a whole-number fps
+        fps_count = fps_count + 1;
+        if [now - fps_window >= 1.0] do
+        {
+            fps_shown = fps_count;
+            fps_count = 0;
+            fps_window = now;
+        }
+        if [elapsed > 0.1] do
+        {
+            elapsed = 0.1;
+        }
+        pending = pending + elapsed;
+        while [pending >= step_size] do
+        {
+            let turn = 0;
+            let thrust = 0;
+            let fire = 0;
+            let weapon_cycle = 0;
+            if [[handle, left_key] glfw::key_held] do
+            {
+                turn = 1;
+            }
+            if [[handle, right_key] glfw::key_held] do
+            {
+                turn = -1;
+            }
+            if [[handle, a_key] glfw::key_held] do
+            {
+                turn = 1;
+            }
+            if [[handle, d_key] glfw::key_held] do
+            {
+                turn = -1;
+            }
+            if [[handle, up_key] glfw::key_held] do
+            {
+                thrust = 1;
+            }
+            if [[handle, w_key] glfw::key_held] do
+            {
+                thrust = 1;
+            }
+            if [[handle, space_key] glfw::key_held] do
+            {
+                fire = 1;
+            }
+            // f advances the weapon selection, but only on its rising edge, so
+            // holding it never cycles repeatedly and one tap cycles once
+            let f_now = 0;
+            if [[handle, f_key] glfw::key_held] do
+            {
+                f_now = 1;
+            }
+            if [f_now > 0 and f_was_held == 0] do
+            {
+                weapon_cycle = 1;
+            }
+            f_was_held = f_now;
+            let controls = [turn = turn, thrust = thrust, fire = fire, weapon_cycle = weapon_cycle];
+            [world, step_size, controls] sim::step;
+            pending = pending - step_size;
+        }
+
+        // convert simulation events into short-lived shader effects
+        foreach [world.events -> event] do
+        {
+            let extent = 20.0 + event.size * 6.0;
+            let duration = 0.18 + event.size * 0.02;
+            if [event.kind == "explosion"] do
+            {
+                extent = 26.0 + event.size * 26.0;
+                duration = 0.42 + event.size * 0.07;
+            }
+            let seed = [0, 65535] random::int * 0.001;
+            let effect = [
+                kind = event.kind, x = event.x, y = event.y, born = now,
+                extent = extent, duration = duration, seed = seed
+            ];
+            [effect] effects:append;
+        }
+        world.events = [];
+
+        // a where-pipeline drops effects whose lifetime has elapsed, capturing now
+        effects = effects where [now - value.born < value.duration];
+
+        if [world.status == "gameover"] do
+        {
+            if [world.score > high_score.value] do
+            {
+                high_score.value = world.score;
+                [world.score] save_high_score;
+            }
+            if [restart_ready_at <= 0.0] do
+            {
+                restart_ready_at = now + 0.75;
+            }
+            else
+            {
+                // avoid the boolean 'and' operator here; it crashes the VM
+                // with "Error: Not a bool" when mixed with call results
+                let enter_ready = now >= restart_ready_at;
+                if [enter_ready] do
+                {
+                    if [[handle, enter_key] glfw::key_held] do
+                    {
+                        world = [world.width, world.height] sim::new_game;
+                        restart_ready_at = 0.0;
+                    }
+                }
+            }
+        }
+
+        [handle, world, effects, shaders, api, now, fps_shown] draw_frame;
+        [frame_start] pace_frame;
+    }
+}
+
+let handle = [1080, 768, "Fracture | Fracturoids"] glfw::open;
+if [handle:typename != "foreign_pointer"] do
+{
+    ["Could not open a GLFW window. Check that a graphical session and OpenGL are available."] print;
+    ret;
+}
+
+// software frame pacing budget: one refresh period per frame; compositors that
+// ignore the vsync request would otherwise let the loop run as fast as it can
+let frame_budget = 1.0 / [] glfw::refresh_rate;
+
+[0.02, 0.03, 0.06, 1.0] gl::clear_colour;
+
+// additive blending lets the shader effects glow over the dark field
+let gl_blend = 0x0BE2;
+let gl_one = 0x0001;
+[gl_blend] gl::enable;
+
+let api = [] glfw::load_shader_api;
+let shaders = [explosion = null, impact = null, background = null, asteroid = null];
+if [api:type != "none"] do
+{
+    [api.blend_func, [gl_one, gl_one]] glfw::call_gl;
+
+    let explosion_source = ["explosion.frag"] read_shader;
+    let explosion_program = [api, null, explosion_source] glfw::build_program;
+    shaders.explosion = [api, explosion_program] shader_entry;
+
+    let impact_source = ["impact.frag"] read_shader;
+    let impact_program = [api, null, impact_source] glfw::build_program;
+    shaders.impact = [api, impact_program] shader_entry;
+
+    let background_source = ["background.frag"] read_shader;
+    let background_program = [api, null, background_source] glfw::build_program;
+    if [background_program != 0] do
+    {
+        let resolution_location = [api.uniform_location, [background_program, "resolution"]] glfw::call_gl;
+        let time_location = [api.uniform_location, [background_program, "time"]] glfw::call_gl;
+        shaders.background = [
+            program = background_program,
+            resolution = resolution_location,
+            time = time_location
+        ];
+    }
+
+    let asteroid_source = ["asteroid.frag"] read_shader;
+    let asteroid_program = [api, null, asteroid_source] glfw::build_program;
+    if [asteroid_program != 0] do
+    {
+        let tint_location = [api.uniform_location, [asteroid_program, "tint"]] glfw::call_gl;
+        let centre_location = [api.uniform_location, [asteroid_program, "centre"]] glfw::call_gl;
+        let radius_location = [api.uniform_location, [asteroid_program, "radius"]] glfw::call_gl;
+        let rotation_location = [api.uniform_location, [asteroid_program, "rotation"]] glfw::call_gl;
+        let seed_location = [api.uniform_location, [asteroid_program, "seed"]] glfw::call_gl;
+        let material_location = [api.uniform_location, [asteroid_program, "material"]] glfw::call_gl;
+        shaders.asteroid = [
+            program = asteroid_program,
+            tint = tint_location,
+            centre = centre_location,
+            radius = radius_location,
+            rotation = rotation_location,
+            seed = seed_location,
+            material = material_location
+        ];
+    }
+}
+
+let logo_texture = [] load_logo_texture;
+
+// the start menu drives the whole session; "quit" ends the application
+let stored_high_score = [] load_high_score;
+let high_score = [value = stored_high_score];
+let mode = "menu";
+while [mode != "quit"] do
+{
+    if [mode == "menu"] do
+    {
+        let choice = [handle, shaders, api, logo_texture] run_menu;
+        if [choice == "new"] do
+        {
+            let dimensions = [handle] glfw::framebuffer_size;
+            let world = [dimensions[0], dimensions[1]] sim::new_game;
+            let outcome = [handle, world, shaders, api, high_score] run_game;
+            if [outcome == null] do
+            {
+                mode = "quit";
+            }
+        }
+        else
+        {
+            if [choice == "scores"] do
+            {
+                let outcome = [handle, high_score, shaders, api] run_scores;
+                if [outcome == null] do
+                {
+                    mode = "quit";
+                }
+            }
+            else
+            {
+                mode = "quit";
+            }
+        }
+    }
+}
+[handle] glfw::close;

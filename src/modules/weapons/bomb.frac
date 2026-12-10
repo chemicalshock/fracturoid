@@ -1,0 +1,54 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file bomb.frac
+//!\brief The sticky bomb: a weakly homing charge that sticks, waits, and scatters.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import math;
+
+import "kit.frac" as kit;
+
+module::bomb
+{
+    //
+    //!\brief Lobs a sticky bomb while it is the selected weapon and fire is held.
+    //!\param state - The mutable game state hash created by the game.
+    //!\param controls - A hash with a fire flag rising while the fire key is held.
+    //!\param dt - The fixed simulation step in seconds.
+    //
+    f::fire [state, controls, dt]
+    {
+        const bomb_shot_speed = 320.0;
+        const bomb_cooldown = 1.0;
+        if [state.bomb_ready_at == null] do
+        {
+            state.bomb_ready_at = 0.0;
+        }
+        if [state.active_weapon == "bomb" and controls.fire > 0] do
+        {
+            let ship = state.ship;
+            if [ship != null] do
+            {
+                if [state.elapsed >= state.bomb_ready_at] do
+                {
+                    let ammo = [state.weapons, "bomb"] kit::weapon_ammo;
+                    if [ammo > 0] do
+                    {
+                        let cos_angle = [ship.angle] math::cos;
+                        let sin_angle = [ship.angle] math::sin;
+                        let origin_x = ship.x + cos_angle * 16.0;
+                        let origin_y = ship.y + sin_angle * 16.0;
+                        let bomb_shot = [origin_x, origin_y, ship.angle,
+                            bomb_shot_speed, "bomb", state.elapsed] kit::new_shot_angle;
+                        [bomb_shot] state.bullets:append;
+                        state.bomb_ready_at = state.elapsed + bomb_cooldown;
+                        state.weapons = [state.weapons, "bomb", -1] kit::add_ammo;
+                    }
+                }
+            }
+        }
+    }
+}

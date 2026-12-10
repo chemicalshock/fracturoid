@@ -1,0 +1,1076 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file asteroids.frac
+//!\brief Orchestrates the Asteroids field: ship, waves, collisions, and scoring.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import math;
+import random;
+
+import "rocks.frac" as rocks;
+import "powerups.frac" as powerups;
+import "weapons.frac" as weapons;
+import "weapons/kit.frac" as kit;
+
+module::asteroids
+{
+    //
+    //!\brief Returns the collision radius for a rock of the given size class.
+    //
+    f::rock_radius [size]
+    {
+        ret [size] rocks::rock_radius;
+    }
+
+    //
+    //!\brief Returns the rounds carried for the named weapon, or zero when not carried.
+    //
+    f::weapon_ammo [weapons, name]
+    {
+        ret [weapons, name] kit::weapon_ammo;
+    }
+
+    //
+    //!\brief Creates the player ship at the centre of the field, facing up.
+    //
+    f::new_ship [width, height]
+    {
+        ret [
+            x = width / 2.0, y = height / 2.0,
+            vx = 0.0, vy = 0.0, angle = 1.5707963, thrusting = 0
+        ];
+    }
+
+    //
+    //!\brief Creates the full game state for a field of the given size.
+    //
+    f::new_game [width, height]
+    {
+        const starting_health = 100;
+        ret [
+            width = width, height = height,
+            score = 0, wave = 0, status = "playing",
+            health = starting_health, base_health = starting_health, max_health = starting_health,
+            health_boost_until = 0.0, damage_ready_at = 0.0,
+            elapsed = 0.0, next_wave_at = 0.8, fire_ready_at = 0.0,
+            missile_ready_at = 0.0,
+            spread_ready_at = 0.0, bomb_ready_at = 0.0,
+            laser_burn = 0.0, laser_on = 0, beam_length = 0.0,
+            shield_until = 0.0, boost_owned = 0, boost_charge = 0.0,
+            turn_hold = 0.0, turn_dir = 0, weapon_selected = 0,
+            ship = [width, height] new_ship, asteroids = [], bullets = [], events = [],
+            weapons = [], drops = [], mines = []
+        ];
+    }
+
+    //
+    //!\brief Registers one shot on a rock; tough rocks crack before they break.
+    //
+    f::hit_rock [state, rock, fragments, blast_boost]
+    {
+        // one hit per rock per frame stops spread shots from chewing a
+        // metal rock down in a single step
+        if [rock.hit_at == state.elapsed] do
+        {
+            ret;
+        }
+        rock.hit_at = state.elapsed;
+        if [rock.hits > 1] do
+        {
+            rock.hits = rock.hits - 1;
+            rock.cracked = 1;
+            let impact = [kind = "impact", x = rock.x, y = rock.y, size = rock.size];
+            [impact] state.events:append;
+            ret;
+        }
+        [state, rock, fragments, blast_boost] break_rock;
+    }
+
+    //
+    //!\brief Kills one rock and records its score, effects, drops, and fragments.
+    //
+    f::break_rock [state, rock, fragments, blast_boost]
+    {
+        rock.dead = 1;
+        // metal rocks are worth double the standard score for their size
+        let base_score = [rock.size] rocks::rock_score;
+        if [rock.type == 2] do
+        {
+            base_score = base_score * 2;
+        }
+        state.score += base_score;
+        let impact = [kind = "impact", x = rock.x, y = rock.y, size = rock.size];
+        [impact] state.events:append;
+        let blast = [kind = "explosion", x = rock.x, y = rock.y, size = rock.size + blast_boost];
+        [blast] state.events:append;
+        // metal rocks often carry a bonus drop; ice almost never does
+        let wants_drop = 0;
+        if [rock.type == 2] do
+        {
+            wants_drop = chance [70%] do
+            {
+                ret 1;
+            }
+            else do
+            {
+                ret 0;
+            };
+        }
+        else if [rock.type == 1] do
+        {
+            wants_drop = chance [10%] do
+            {
+                ret 1;
+            }
+            else do
+            {
+                ret 0;
+            };
+        }
+        else
+        {
+            wants_drop = chance [18%] do
+            {
+                ret 1;
+            }
+            else do
+            {
+                ret 0;
+            };
+        }
+        if [wants_drop > 0] do
+        {
+            let drop = [rock.x, rock.y, state.elapsed] powerups::new_drop;
+            [drop] state.drops:append;
+        }
+        // a destroyed rock rarely seeds a nasty spiky mine
+        let wants_mine = chance [4%] do
+        {
+            ret 1;
+        }
+        else do
+        {
+            ret 0;
+        };
+        if [wants_mine > 0] do
+        {
+            let mine = [rock.x, rock.y, state.elapsed] powerups::new_mine;
+            [mine] state.mines:append;
+        }
+        if [rock.size > 1] do
+        {
+            // icy shrapnel stays icy; metal shrapnel is ordinary debris so
+            // tough rocks do not breed tougher rocks across the field
+            let piece_type = rock.type;
+            if [piece_type == 2] do
+            {
+                piece_type = 0;
+            }
+            for [piece in 0 .. 1] do
+            {
+                let heading = [0, 628] random::int * 1%;
+                let speed = [60, 140] random::int * 1.0;
+                let fragment = [rock.x, rock.y, rock.size - 1, heading, speed, piece_type] rocks::new_rock;
+                [fragment] fragments:append;
+            }
+        }
+    }
+
+    //
+    //!\brief Detonates a mine, breaking nearby rocks and damaging a close ship.
+    //!\param state - The mutable game state hash created by new_game.
+    //!\param mine - The mine hash to detonate; it is marked dead.
+    //!\param rocks - The rock list swept by the blast.
+    //!\param fragments - The list receiving split fragments from broken rocks.
+    //
+    f::mine_blast [state, mine, rocks, fragments]
+    {
+        const blast_sq = 28900.0;
+        mine.dead = 1;
+        let blast = [kind = "explosion", x = mine.x, y = mine.y, size = 4];
+        [blast] state.events:append;
+        let width = state.width;
+        let height = state.height;
+        for [rock_index in 0 .. rocks:size - 1] do
+        {
+            let rock = rocks[rock_index];
+            if [rock.dead == 0] do
+            {
+                let rdx = [rock.x - mine.x, width] wrap_delta;
+                let rdy = [rock.y - mine.y, height] wrap_delta;
+                // the blast reaches 170 pixels (28900.0 is 170 squared)
+                if [rdx * rdx + rdy * rdy < blast_sq] do
+                {
+                    [state, rock, fragments, 1] break_rock;
+                }
+            }
+        }
+        [state, mine.x, mine.y, blast_sq, 40] damage_ship_in_blast;
+    }
+
+    //
+    //!\brief Detonates a gravity well, smashing rocks, mines, drops, and shots nearby.
+    //!\param state - The mutable game state hash created by new_game.
+    //!\param x - The x centre of the blast.
+    //!\param y - The y centre of the blast.
+    //!\param fragments - The list receiving split fragments from broken rocks.
+    //!\param shots - The live shot list swept by the blast.
+    //
+    f::gravity_blast [state, x, y, fragments, shots]
+    {
+        // the blast reaches 240 pixels (57600.0 is 240 squared)
+        let blast_sq = 57600.0;
+        let blast = [kind = "explosion", x = x, y = y, size = 7];
+        [blast] state.events:append;
+        let width = state.width;
+        let height = state.height;
+        let rocks = state.asteroids;
+        for [rock_index in 0 .. rocks:size - 1] do
+        {
+            let rock = rocks[rock_index];
+            if [rock.dead == 0] do
+            {
+                let rdx = [rock.x - x, width] wrap_delta;
+                let rdy = [rock.y - y, height] wrap_delta;
+                if [rdx * rdx + rdy * rdy < blast_sq] do
+                {
+                    [state, rock, fragments, 2] break_rock;
+                }
+            }
+        }
+        let mines = state.mines;
+        for [mine_index in 0 .. mines:size - 1] do
+        {
+            let mine = mines[mine_index];
+            if [mine.dead == 0] do
+            {
+                let mdx = [mine.x - x, width] wrap_delta;
+                let mdy = [mine.y - y, height] wrap_delta;
+                if [mdx * mdx + mdy * mdy < blast_sq] do
+                {
+                    mine.dead = 1;
+                    let pop = [kind = "explosion", x = mine.x, y = mine.y, size = 3];
+                    [pop] state.events:append;
+                }
+            }
+        }
+        let drops = state.drops;
+        for [drop_index in 0 .. drops:size - 1] do
+        {
+            let drop = drops[drop_index];
+            if [drop.dead == 0] do
+            {
+                let ddx = [drop.x - x, width] wrap_delta;
+                let ddy = [drop.y - y, height] wrap_delta;
+                if [ddx * ddx + ddy * ddy < blast_sq] do
+                {
+                    drop.dead = 1;
+                    let fizzle = [kind = "impact", x = drop.x, y = drop.y, size = 1];
+                    [fizzle] state.events:append;
+                }
+            }
+        }
+        for [shot_index in 0 .. shots:size - 1] do
+        {
+            let shot = shots[shot_index];
+            if [shot.dead == 0 and shot.attached == 0] do
+            {
+                let sdx = [shot.x - x, width] wrap_delta;
+                let sdy = [shot.y - y, height] wrap_delta;
+                if [sdx * sdx + sdy * sdy < blast_sq] do
+                {
+                    shot.dead = 1;
+                }
+            }
+        }
+        [state, x, y, blast_sq, 55] damage_ship_in_blast;
+    }
+
+    //
+    //!\brief Drags one moving entity towards a gravity field using wrapped offsets.
+    //!\param obj - An entity hash carrying x, y, vx, and vy fields.
+    //!\param cx - The x centre of the gravity field.
+    //!\param cy - The y centre of the gravity field.
+    //!\param width - The field width used for horizontal wrapping.
+    //!\param height - The field height used for vertical wrapping.
+    //!\param dt - The fixed simulation step in seconds.
+    //!\param accel - The pull acceleration in pixels per second squared.
+    //!\param cap - The speed limit applied after the pull.
+    //!\param reach_sq - The squared reach of the field.
+    //!\returns 1 when the entity was inside the field and was pulled.
+    //
+    f::attract [obj, cx, cy, width, height, dt, accel, cap, reach_sq]
+    {
+        let dx = [cx - obj.x, width] wrap_delta;
+        let dy = [cy - obj.y, height] wrap_delta;
+        if [dx * dx + dy * dy >= reach_sq] do
+        {
+            ret 0;
+        }
+        let dist = [dx * dx + dy * dy] math::sqrt;
+        if [dist > 0.5] do
+        {
+            obj.vx += dx / dist * accel * dt;
+            obj.vy += dy / dist * accel * dt;
+            let speed = [obj.vx * obj.vx + obj.vy * obj.vy] math::sqrt;
+            if [speed > cap] do
+            {
+                obj.vx *= cap / speed;
+                obj.vy *= cap / speed;
+            }
+        }
+        ret 1;
+    }
+
+    //
+    //!\brief Advances the simulation by dt seconds using the given controls.
+    //!\param state - The mutable game state hash created by new_game.
+    //!\param dt - The fixed simulation step in seconds.
+    //!\param controls - A hash with turn (-1, 0, or 1), thrust, fire, and
+    //!weapon_cycle (a rising edge flag meaning "F was tapped") values.
+    //
+    f::step [state, dt, controls]
+    {
+        const turn_base = 2.0;
+        const turn_ramp = 2.5;
+        const turn_ramp_max = 1.5;
+        const thrust_accel = 380.0;
+        const drag = 0.6;
+        const max_speed = 430.0;
+        const shot_lifetime = 1.15;
+        const ship_radius = 14.0;
+        const wave_delay = 1.6;
+        const missile_speed = 420.0;
+        const missile_turn = 9.0;
+        const missile_lifetime = 3.2;
+        const drop_lifetime = 14.0;
+        const drop_radius = 13.0;
+        const bomb_shot_speed = 320.0;
+        const bomb_fuse = 5.0;
+        const bomb_expiry = 6.0;
+        const bomb_turn = 4.0;
+        const pellet_speed = 380.0;
+        const boost_max_time = 3.0;
+        const mine_attract_sq = 14400.0;
+        const mine_ship_blast_sq = 784.0;
+        const mine_shot_sq = 256.0;
+        const gravity_shot_speed = 280.0;
+        const gravity_turn = 3.0;
+        const gravity_fuse = 2.5;
+        const gravity_attract_sq = 90000.0;
+        const gravity_pull = 640.0;
+        const gravity_pull_cap = 380.0;
+
+        state.elapsed += dt;
+        if [state.max_health > state.base_health and state.elapsed >= state.health_boost_until] do
+        {
+            state.max_health = state.base_health;
+            if [state.health > state.max_health] do
+            {
+                state.health = state.max_health;
+            }
+        }
+        let playing = state.status == "playing";
+        let width = state.width;
+        let height = state.height;
+        let fragments = [];
+        let fresh_shots = [];
+
+        if [playing] do
+        {
+            // holding the thrust builds a boost charge that decays when released
+            if [state.boost_owned > 0] do
+            {
+                if [controls.thrust > 0] do
+                {
+                    state.boost_charge += dt;
+                }
+                else
+                {
+                    state.boost_charge -= dt * 2.0;
+                }
+                if [state.boost_charge > boost_max_time] do
+                {
+                    state.boost_charge = boost_max_time;
+                }
+                if [state.boost_charge < 0.0] do
+                {
+                    state.boost_charge = 0.0;
+                }
+            }
+            let boost_mult = 1.0 + state.boost_charge * 0.3333333;
+            let rocks = state.asteroids;
+            let rock_count = rocks:size;
+            if [rock_count == 0 and state.elapsed >= state.next_wave_at] do
+            {
+                [state] rocks::spawn_wave;
+            }
+
+            let ship = state.ship;
+            if [ship != null] do
+            {
+                // holding the turn ramps the rotation speed up, so quick taps give
+                // precise micro-adjustments while a long hold spins fast; releasing
+                // or reversing direction resets the ramp
+                let turn_mult = 1.0;
+                if [controls.turn != 0] do
+                {
+                    if [state.turn_dir == controls.turn] do
+                    {
+                        state.turn_hold += dt;
+                    }
+                    else
+                    {
+                        state.turn_hold = 0.0;
+                        state.turn_dir = controls.turn;
+                    }
+                    if [state.turn_hold > turn_ramp_max] do
+                    {
+                        state.turn_hold = turn_ramp_max;
+                    }
+                    turn_mult = 1.0 + state.turn_hold * turn_ramp;
+                }
+                else
+                {
+                    state.turn_hold = 0.0;
+                    state.turn_dir = 0;
+                }
+                ship.angle += controls.turn * turn_base * turn_mult * dt;
+                ship.thrusting = 0;
+                if [controls.thrust > 0] do
+                {
+                    ship.vx += [ship.angle] math::cos * thrust_accel * boost_mult * dt;
+                    ship.vy += [ship.angle] math::sin * thrust_accel * boost_mult * dt;
+                    ship.thrusting = 1;
+                }
+                let drag_factor = 1.0 - drag * dt;
+                ship.vx *= drag_factor;
+                ship.vy *= drag_factor;
+                let speed = [ship.vx * ship.vx + ship.vy * ship.vy] math::sqrt;
+                let top_speed = max_speed * boost_mult;
+                if [speed > top_speed] do
+                {
+                    let scale = top_speed / speed;
+                    ship.vx *= scale;
+                    ship.vy *= scale;
+                }
+                ship.x = [ship.x + ship.vx * dt, 0.0, width] rocks::wrap_value;
+                ship.y = [ship.y + ship.vy * dt, 0.0, height] rocks::wrap_value;
+            }
+
+            // the weapons hub handles weapon cycling, the ammo fallback, and firing
+            [state, controls, dt] weapons::fire;
+
+            // the laser beam reaches across the whole screen diagonally
+            if [state.laser_on > 0] do
+            {
+                state.beam_length = [width * width + height * height] math::sqrt;
+            }
+            else
+            {
+                state.beam_length = 0.0;
+            }
+
+            // the laser beam kills any rock sitting in its corridor
+            if [state.laser_on > 0] do
+            {
+                let ship = state.ship;
+                if [ship != null] do
+                {
+                    let dir_x = [ship.angle] math::cos;
+                    let dir_y = [ship.angle] math::sin;
+                    let beam_rocks = state.asteroids;
+                    for [rock_index in 0 .. beam_rocks:size - 1] do
+                    {
+                        let rock = beam_rocks[rock_index];
+                        if [rock.dead == 0] do
+                        {
+                            let dx = [rock.x - ship.x, width] wrap_delta;
+                            let dy = [rock.y - ship.y, height] wrap_delta;
+                            // the projection along the beam finds rocks ahead only
+                            let proj = dx * dir_x + dy * dir_y;
+                            if [proj >= 0] do
+                            {
+                                if [proj <= state.beam_length] do
+                                {
+                                    let perp_sq = dx * dx + dy * dy - proj * proj;
+                                    if [perp_sq < 0] do
+                                    {
+                                        perp_sq = 0;
+                                    }
+                                    let radius = [rock.size] rocks::rock_radius;
+                                    if [perp_sq <= radius * radius] do
+                                    {
+                                        [state, rock, fragments, 0] break_rock;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let rocks = state.asteroids;
+        for [index in 0 .. rocks:size - 1] do
+        {
+            let rock = rocks[index];
+            rock.x = [rock.x + rock.vx * dt, 0.0, width] rocks::wrap_value;
+            rock.y = [rock.y + rock.vy * dt, 0.0, height] rocks::wrap_value;
+        }
+
+        let shots = state.bullets;
+        for [index in 0 .. shots:size - 1] do
+        {
+            let shot = shots[index];
+            // missiles steer strongly; sticky bombs track only weakly
+            let shot_turn = 0.0;
+            let home_speed = 0.0;
+            if [shot.kind == "missile"] do
+            {
+                shot_turn = missile_turn;
+                home_speed = missile_speed;
+            }
+            if [shot.kind == "bomb"] do
+            {
+                shot_turn = bomb_turn;
+                home_speed = bomb_shot_speed;
+            }
+            if [shot.kind == "gravity"] do
+            {
+                shot_turn = gravity_turn;
+                home_speed = gravity_shot_speed;
+            }
+            if [shot_turn > 0.0] do
+            {
+                // home in on the nearest live rock using the shortest wrapped offset
+                let target = -1;
+                let best = width * width + height * height;
+                for [rock_index in 0 .. rocks:size - 1] do
+                {
+                    let rock = rocks[rock_index];
+                    if [rock.dead == 0] do
+                    {
+                        let dx = [rock.x - shot.x, width] wrap_delta;
+                        let dy = [rock.y - shot.y, height] wrap_delta;
+                        let dist_sq = dx * dx + dy * dy;
+                        if [dist_sq < best] do
+                        {
+                            best = dist_sq;
+                            target = rock_index;
+                        }
+                    }
+                }
+                if [target >= 0] do
+                {
+                    let rock = rocks[target];
+                    let dx = [rock.x - shot.x, width] wrap_delta;
+                    let dy = [rock.y - shot.y, height] wrap_delta;
+                    let dist = [dx * dx + dy * dy] math::sqrt;
+                    if [dist > 0.5] do
+                    {
+                        let blend = shot_turn * dt;
+                        if [blend > 1.0] do
+                        {
+                            blend = 1.0;
+                        }
+                        let want_vx = dx / dist * home_speed;
+                        let want_vy = dy / dist * home_speed;
+                        shot.vx += (want_vx - shot.vx) * blend;
+                        shot.vy += (want_vy - shot.vy) * blend;
+                        // renormalise so steering cannot bleed off the homing speed
+                        let speed = [shot.vx * shot.vx + shot.vy * shot.vy] math::sqrt;
+                        if [speed > 0.5] do
+                        {
+                            shot.vx *= home_speed / speed;
+                            shot.vy *= home_speed / speed;
+                        }
+                    }
+                }
+            }
+            shot.x += shot.vx * dt;
+            shot.y += shot.vy * dt;
+            // homing missiles and sticky bombs wrap with the field
+            let wrapping = 0;
+            if [shot.kind == "missile"] do
+            {
+                wrapping = 1;
+            }
+            if [shot.kind == "bomb" or shot.kind == "gravity"] do
+            {
+                wrapping = 1;
+            }
+            if [wrapping > 0] do
+            {
+                shot.x = [shot.x, 0.0, width] rocks::wrap_value;
+                shot.y = [shot.y, 0.0, height] rocks::wrap_value;
+            }
+            if [shot.kind == "bomb" or shot.kind == "gravity"] do
+            {
+                // find the nearest live rock so the charge can stick or ride along
+                let attach_target = -1;
+                let best = width * width + height * height;
+                for [rock_index in 0 .. rocks:size - 1] do
+                {
+                    let rock = rocks[rock_index];
+                    if [rock.dead == 0] do
+                    {
+                        let dx = [rock.x - shot.x, width] wrap_delta;
+                        let dy = [rock.y - shot.y, height] wrap_delta;
+                        let dist_sq = dx * dx + dy * dy;
+                        if [dist_sq < best] do
+                        {
+                            best = dist_sq;
+                            attach_target = rock_index;
+                        }
+                    }
+                }
+                if [attach_target >= 0] do
+                {
+                    let rock = rocks[attach_target];
+                    let reach = [rock.size] rocks::rock_radius + 6.0;
+                    if [best <= reach * reach] do
+                    {
+                        // stick: pin the bomb to the rock at its current offset
+                        shot.attached = 1;
+                        if [shot.attach_at <= 0.0] do
+                        {
+                            shot.attach_at = state.elapsed;
+                        }
+                        shot.anchor_x = shot.x - rock.x;
+                        shot.anchor_y = shot.y - rock.y;
+                        shot.vx = 0.0;
+                        shot.vy = 0.0;
+                        shot.x = [rock.x + shot.anchor_x, 0.0, width] rocks::wrap_value;
+                        shot.y = [rock.y + shot.anchor_y, 0.0, height] rocks::wrap_value;
+                    }
+                    else if [shot.attached > 0] do
+                    {
+                        // the rock it clung to broke apart; start homing again
+                        shot.attached = 0;
+                        shot.attach_at = 0.0;
+                    }
+                }
+            }
+            // a stuck bomb detonates once its five-second fuse runs out
+            if [shot.kind == "bomb"] do
+            {
+                if [shot.attached > 0] do
+                {
+                    if [state.elapsed - shot.attach_at >= bomb_fuse] do
+                    {
+                        shot.dead = 1;
+                        let blast = [kind = "explosion", x = shot.x, y = shot.y, size = 4];
+                        [blast] state.events:append;
+                        // scatter a radial ring of pellets with a little rotation jitter
+                        let jitter = [0, 62] random::int * 1% * 0.1;
+                        for [pellet_index in 0 .. 7] do
+                        {
+                            let angle = pellet_index * 0.7853982 + jitter;
+                            let pellet = [shot.x, shot.y, angle,
+                                pellet_speed, "pellet", state.elapsed] kit::new_shot_angle;
+                            [pellet] fresh_shots:append;
+                        }
+                    }
+                }
+            }
+            // a charged gravity well tears a hole in the field
+            if [shot.kind == "gravity"] do
+            {
+                if [shot.attached > 0] do
+                {
+                    if [state.elapsed - shot.attach_at >= gravity_fuse] do
+                    {
+                        shot.dead = 1;
+                        [state, shot.x, shot.y, fragments, shots] gravity_blast;
+                    }
+                }
+            }
+            // missiles stay live longer than plain shots; stuck bombs wait for the fuse
+            let expiry = shot_lifetime;
+            if [shot.kind == "missile"] do
+            {
+                expiry = missile_lifetime;
+            }
+            if [shot.kind == "bomb" or shot.kind == "gravity"] do
+            {
+                expiry = bomb_expiry;
+                if [shot.attached > 0] do
+                {
+                    expiry = 1000.0;
+                }
+            }
+            if [state.elapsed - shot.born > expiry] do
+            {
+                shot.dead = 1;
+            }
+        }
+        // shots split rocks; a rock only breaks once per step
+        for [rock_index in 0 .. rocks:size - 1] do
+        {
+            let rock = rocks[rock_index];
+            if [rock.dead == 0] do
+            {
+                let radius = [rock.size] rocks::rock_radius;
+                for [shot_index in 0 .. shots:size - 1] do
+                {
+                    let shot = shots[shot_index];
+                    // a bomb clinging to the rock rides it until its fuse runs out
+                    if [shot.dead == 0 and shot.attached == 0] do
+                    {
+                        let dx = shot.x - rock.x;
+                        let dy = shot.y - rock.y;
+                        if [dx * dx + dy * dy <= radius * radius] do
+                        {
+                            shot.dead = 1;
+                            // hit_rock lets tough rocks crack before they break;
+                            // a missile detonation is punchier than a plain shot
+                            let blast_boost = 0;
+                            if [shot.kind == "missile"] do
+                            {
+                                blast_boost = 2;
+                            }
+                            [state, rock, fragments, blast_boost] hit_rock;
+                        }
+                    }
+                }
+            }
+        }
+
+        // spiky mines drift across the field, seek the ship when near, and blow up
+        let mines = state.mines;
+        for [index in 0 .. mines:size - 1] do
+        {
+            let mine = mines[index];
+            mine.x = [mine.x + mine.vx * dt, 0.0, width] rocks::wrap_value;
+            mine.y = [mine.y + mine.vy * dt, 0.0, height] rocks::wrap_value;
+        }
+        if [playing] do
+        {
+            let ship = state.ship;
+            if [ship != null] do
+            {
+                for [index in 0 .. mines:size - 1] do
+                {
+                    let mine = mines[index];
+                    if [mine.dead == 0 and state.ship != null] do
+                    {
+                        let dx = [ship.x - mine.x, width] wrap_delta;
+                        let dy = [ship.y - mine.y, height] wrap_delta;
+                        let dist_sq = dx * dx + dy * dy;
+                        if [dist_sq < mine_attract_sq] do
+                        {
+                            // pull the mine towards the ship, capped at a creep speed
+                            let dist = [dist_sq] math::sqrt;
+                            if [dist > 0.5] do
+                            {
+                                mine.vx += dx / dist * 520.0 * dt;
+                                mine.vy += dy / dist * 520.0 * dt;
+                            }
+                            let speed = [mine.vx * mine.vx + mine.vy * mine.vy] math::sqrt;
+                            if [speed > 260.0] do
+                            {
+                                mine.vx *= 260.0 / speed;
+                                mine.vy *= 260.0 / speed;
+                            }
+                        }
+                        if [dist_sq < mine_ship_blast_sq] do
+                        {
+                            // contact triggers the same blast as a shot
+                            [state, mine, rocks, fragments] mine_blast;
+                        }
+                    }
+                }
+            }
+        }
+        state.mines = mines where [value.dead == 0];
+
+        // shots detonate mines on contact; up close the blast still catches the ship
+        for [shot_index in 0 .. shots:size - 1] do
+        {
+            let shot = shots[shot_index];
+            if [shot.dead == 0] do
+            {
+                for [mine_index in 0 .. mines:size - 1] do
+                {
+                    let mine = mines[mine_index];
+                    if [mine.dead == 0] do
+                    {
+                        let dx = shot.x - mine.x;
+                        let dy = shot.y - mine.y;
+                        if [dx * dx + dy * dy <= mine_shot_sq] do
+                        {
+                            shot.dead = 1;
+                            [state, mine, rocks, fragments] mine_blast;
+                        }
+                    }
+                }
+            }
+        }
+
+        if [state.ship != null] do
+        {
+            [state, rocks, ship_radius] collide_ship;
+        }
+
+        // bonus drops drift slowly, wrap the field, and expire with age
+        let drops = state.drops;
+        for [index in 0 .. drops:size - 1] do
+        {
+            let drop = drops[index];
+            drop.x = [drop.x + drop.vx * dt, 0.0, width] rocks::wrap_value;
+            drop.y = [drop.y + drop.vy * dt, 0.0, height] rocks::wrap_value;
+            if [state.elapsed - drop.born > drop_lifetime] do
+            {
+                drop.dead = 1;
+            }
+        }
+
+        // a rock ploughing through a drop smashes it
+        if [playing] do
+        {
+            for [drop_index in 0 .. drops:size - 1] do
+            {
+                let drop = drops[drop_index];
+                if [drop.dead == 0] do
+                {
+                    for [rock_index in 0 .. rocks:size - 1] do
+                    {
+                        if [drop.dead == 0] do
+                        {
+                            let rock = rocks[rock_index];
+                            if [rock.dead == 0] do
+                            {
+                                let reach = [rock.size] rocks::rock_radius + drop_radius;
+                                let dx = rock.x - drop.x;
+                                let dy = rock.y - drop.y;
+                                if [dx * dx + dy * dy <= reach * reach] do
+                                {
+                                    drop.dead = 1;
+                                    let fizzle = [kind = "impact", x = drop.x, y = drop.y, size = 1];
+                                    [fizzle] state.events:append;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // the ship collects a drop by flying into it
+        let pickup_ship = state.ship;
+        if [playing and pickup_ship != null] do
+        {
+            for [index in 0 .. drops:size - 1] do
+            {
+                let drop = drops[index];
+                if [drop.dead == 0] do
+                {
+                    let reach = ship_radius + drop_radius;
+                    let dx = drop.x - pickup_ship.x;
+                    let dy = drop.y - pickup_ship.y;
+                    if [dx * dx + dy * dy <= reach * reach] do
+                    {
+                        drop.dead = 1;
+                        [state, drop] powerups::apply;
+                        let pickup = [kind = "pickup", x = drop.x, y = drop.y, size = 2];
+                        [pickup] state.events:append;
+                    }
+                }
+            }
+        }
+        state.drops = drops where [value.dead == 0];
+
+        // gravity wells drag nearby rocks, mines, drops, and loose shots inward
+        if [playing] do
+        {
+            for [index in 0 .. shots:size - 1] do
+            {
+                let field = shots[index];
+                if [field.kind == "gravity" and field.attached > 0 and field.dead == 0] do
+                {
+                    for [rock_index in 0 .. rocks:size - 1] do
+                    {
+                        let rock = rocks[rock_index];
+                        if [rock.dead == 0] do
+                        {
+                            [rock, field.x, field.y, width, height, dt,
+                                gravity_pull, gravity_pull_cap, gravity_attract_sq] attract;
+                        }
+                    }
+                    for [mine_index in 0 .. mines:size - 1] do
+                    {
+                        let mine = mines[mine_index];
+                        if [mine.dead == 0] do
+                        {
+                            [mine, field.x, field.y, width, height, dt,
+                                gravity_pull, gravity_pull_cap, gravity_attract_sq] attract;
+                        }
+                    }
+                    for [drop_index in 0 .. drops:size - 1] do
+                    {
+                        let drop = drops[drop_index];
+                        if [drop.dead == 0] do
+                        {
+                            [drop, field.x, field.y, width, height, dt,
+                                gravity_pull, gravity_pull_cap, gravity_attract_sq] attract;
+                        }
+                    }
+                    // loose shots get a weaker pull so the vortex curves them in
+                    for [shot_index in 0 .. shots:size - 1] do
+                    {
+                        let pulled = shots[shot_index];
+                        if [pulled.dead == 0 and pulled.attached == 0] do
+                        {
+                            [pulled, field.x, field.y, width, height, dt,
+                                gravity_pull * 0.5, gravity_pull_cap, gravity_attract_sq] attract;
+                        }
+                    }
+                }
+            }
+        }
+
+        // where-pipelines filter out the dead entities in one expression
+        let kept_shots = shots where [value.dead == 0];
+        state.bullets = kept_shots;
+        // fresh shots born this step join the surviving list, not the stale one
+        foreach [fresh_shots -> pellet] do
+        {
+            [pellet] state.bullets:append;
+        }
+
+        let kept_rocks = rocks where [value.dead == 0];
+        foreach [fragments -> fragment] do
+        {
+            [fragment] kept_rocks:append;
+        }
+        state.asteroids = kept_rocks;
+    }
+}
+
+//
+//!\brief Adjusts a displacement across one field edge to find the nearer image.
+//
+f::wrap_delta [delta, span]
+{
+    let half_span = span / 2;
+    if [delta > half_span] do
+    {
+        delta -= span;
+    }
+    if [delta < 0 - half_span] do
+    {
+        delta += span;
+    }
+    ret delta;
+}
+
+//
+//!\brief Absorbs a hit with the shield or applies hull damage and handles destruction.
+//
+f::damage_ship [state, amount]
+{
+    let ship = state.ship;
+    if [ship == null or state.elapsed < state.shield_until or state.elapsed < state.damage_ready_at] do
+    {
+        ret;
+    }
+
+    state.health -= amount;
+    state.damage_ready_at = state.elapsed + 0.65;
+    let impact = [kind = "impact", x = ship.x, y = ship.y, size = 3];
+    [impact] state.events:append;
+    if [state.health <= 0] do
+    {
+        state.health = 0;
+        let blast = [kind = "explosion", x = ship.x, y = ship.y, size = 5];
+        [blast] state.events:append;
+        state.ship = null;
+        state.laser_on = 0;
+        state.status = "gameover";
+    }
+}
+
+//
+//!\brief Applies blast damage to a ship within the wrapped blast radius.
+//
+f::damage_ship_in_blast [state, x, y, radius_sq, amount]
+{
+    let ship = state.ship;
+    if [ship == null] do
+    {
+        ret;
+    }
+    let dx = [ship.x - x, state.width] wrap_delta;
+    let dy = [ship.y - y, state.height] wrap_delta;
+    if [dx * dx + dy * dy < radius_sq] do
+    {
+        [state, amount] damage_ship;
+    }
+}
+
+//
+//!\brief Resolves the first rock contact and pushes the ship clear of its surface.
+//
+f::collide_ship [state, rocks, ship_radius]
+{
+    let ship = state.ship;
+    let width = state.width;
+    let height = state.height;
+    foreach [rocks -> rock] do
+    {
+        if [rock.dead == 0] do
+        {
+            let reach = [rock.size] rocks::rock_radius + ship_radius;
+            let nx = [ship.x - rock.x, width] wrap_delta;
+            let ny = [ship.y - rock.y, height] wrap_delta;
+            let distance_sq = nx * nx + ny * ny;
+            if [distance_sq <= reach * reach] do
+            {
+                if [distance_sq > 0.0001] do
+                {
+                    let distance = [distance_sq] math::sqrt;
+                    nx /= distance;
+                    ny /= distance;
+                }
+                else
+                {
+                    // if the centres overlap exactly, use the ship's heading
+                    nx = [ship.angle] math::cos;
+                    ny = [ship.angle] math::sin;
+                }
+
+                let approach = (ship.vx - rock.vx) * nx + (ship.vy - rock.vy) * ny;
+                let kick = 110.0 - approach;
+                if [approach < -110.0] do
+                {
+                    kick = -2.0 * approach;
+                }
+                if [kick > 0.0] do
+                {
+                    ship.vx += kick * nx;
+                    ship.vy += kick * ny;
+                }
+                rock.vx -= nx * 45.0;
+                rock.vy -= ny * 45.0;
+
+                // leave a small gap so the same contact does not immediately repeat
+                ship.x = [rock.x + nx * (reach + 2.0), 0.0, width] rocks::wrap_value;
+                ship.y = [rock.y + ny * (reach + 2.0), 0.0, height] rocks::wrap_value;
+                if [state.elapsed < state.shield_until] do
+                {
+                    let impact = [kind = "impact", x = ship.x, y = ship.y, size = 2];
+                    [impact] state.events:append;
+                }
+                else
+                {
+                    [state, 10 + rock.size * 5] damage_ship;
+                }
+                ret;
+            }
+        }
+    }
+}

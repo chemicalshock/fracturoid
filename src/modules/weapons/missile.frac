@@ -1,0 +1,43 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file missile.frac
+//!\brief The homing missile weapon: one shot per press, spending carried ammo.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import "kit.frac" as kit;
+
+module::missile
+{
+    //
+    //!\brief Fires a homing missile while it is the selected weapon and fire is held.
+    //!\param state - The mutable game state hash created by the game.
+    //!\param controls - A hash with a fire flag rising while the fire key is held.
+    //!\param dt - The fixed simulation step in seconds.
+    //
+    f::fire [state, controls, dt]
+    {
+        const missile_cooldown = 0.45;
+        if [state.missile_ready_at == null] do
+        {
+            state.missile_ready_at = 0.0;
+        }
+        if [state.active_weapon == "missile" and controls.fire > 0] do
+        {
+            let ship = state.ship;
+            if [ship != null and state.elapsed >= state.missile_ready_at] do
+            {
+                let ammo = [state.weapons, "missile"] kit::weapon_ammo;
+                if [ammo > 0] do
+                {
+                    let missile = [ship, state.elapsed] kit::new_missile;
+                    [missile] state.bullets:append;
+                    state.missile_ready_at = state.elapsed + missile_cooldown;
+                    state.weapons = [state.weapons, "missile", -1] kit::add_ammo;
+                }
+            }
+        }
+    }
+}

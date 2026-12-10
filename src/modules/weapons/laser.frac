@@ -1,0 +1,53 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file laser.frac
+//!\brief The continuous laser weapon: a beam that burns carried ammo while firing.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import "kit.frac" as kit;
+
+module::laser
+{
+    //
+    //!\brief Burns laser ammo while the laser is the selected weapon and fire is held.
+    //!\param state - The mutable game state hash created by the game.
+    //!\param controls - A hash with a fire flag rising while the fire key is held.
+    //!\param dt - The fixed simulation step in seconds.
+    //
+    f::fire [state, controls, dt]
+    {
+        const laser_interval = 0.15;
+        if [state.laser_burn == null] do
+        {
+            state.laser_burn = 0.0;
+        }
+        // the beam only lives while this weapon fires; reset every step
+        state.laser_on = 0;
+        if [state.active_weapon == "laser" and controls.fire > 0] do
+        {
+            state.laser_burn += dt;
+            while [state.laser_burn >= laser_interval] do
+            {
+                let ammo = [state.weapons, "laser"] kit::weapon_ammo;
+                if [ammo > 0] do
+                {
+                    state.laser_burn -= laser_interval;
+                    state.weapons = [state.weapons, "laser", -1] kit::add_ammo;
+                    state.laser_on = 1;
+                }
+                else
+                {
+                    // empty: stop the burn clock so the loop exits
+                    state.laser_burn = 0.0;
+                }
+            }
+        }
+        else
+        {
+            state.laser_burn = 0.0;
+        }
+    }
+}

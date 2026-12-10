@@ -1,0 +1,43 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file blaster.frac
+//!\brief The default weapon: a limited volley of rapid shots, always available.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import "kit.frac" as kit;
+
+module::blaster
+{
+    //
+    //!\brief Fires the blaster while it is the selected weapon and fire is held.
+    //!\param state - The mutable game state hash created by the game.
+    //!\param controls - A hash with a fire flag rising while the fire key is held.
+    //!\param dt - The fixed simulation step in seconds.
+    //
+    f::fire [state, controls, dt]
+    {
+        const max_shots = 4;
+        const shot_cooldown = 0.2;
+        if [state.fire_ready_at == null] do
+        {
+            state.fire_ready_at = 0.0;
+        }
+        if [state.active_weapon == "blaster" and controls.fire > 0] do
+        {
+            let ship = state.ship;
+            if [ship != null and state.elapsed >= state.fire_ready_at] do
+            {
+                let shots = state.bullets;
+                if [shots:size < max_shots] do
+                {
+                    let shot = [ship, state.elapsed] kit::new_shot;
+                    [shot] state.bullets:append;
+                    state.fire_ready_at = state.elapsed + shot_cooldown;
+                }
+            }
+        }
+    }
+}

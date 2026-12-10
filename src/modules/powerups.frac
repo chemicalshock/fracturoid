@@ -1,0 +1,169 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file powerups.frac
+//!\brief Creates bonus drops and spiky mines, and applies picked-up effects.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import math;
+import random;
+
+import "weapons/kit.frac" as kit;
+
+module::powerups
+{
+    //
+    //!\brief Creates a slow-drifting bonus drop of a randomly picked kind.
+    //
+    f::new_drop [x, y, elapsed]
+    {
+        let heading = [0, 628] random::int * 1%;
+        let drift = 16.0 + [0, 22] random::int * 1.0;
+        // a chance chain rolls the drop kind; the shares sum to 74% and the
+        // remainder falls through to the missile default
+        let code = chance [12%] do
+        {
+            ret 1;
+        }
+        else chance [12%] do
+        {
+            ret 2;
+        }
+        else chance [12%] do
+        {
+            ret 3;
+        }
+        else chance [8%] do
+        {
+            ret 4;
+        }
+        else chance [8%] do
+        {
+            ret 5;
+        }
+        else chance [8%] do
+        {
+            ret 6;
+        }
+        else chance [8%] do
+        {
+            ret 7;
+        }
+        else chance [6%] do
+        {
+            ret 8;
+        }
+        else do
+        {
+            ret 0;
+        };
+        let kind = "missile";
+        // random::int has a half-open range, so the upper bound is exclusive
+        let ammo = [1, 6] random::int;
+        if [code == 1] do
+        {
+            kind = "shield";
+            ammo = 0;
+        }
+        else if [code == 2] do
+        {
+            kind = "laser";
+            ammo = [12, 26] random::int;
+        }
+        else if [code == 3] do
+        {
+            kind = "spread";
+            ammo = [2, 8] random::int;
+        }
+        else if [code == 4] do
+        {
+            kind = "bomb";
+            ammo = 1 + [1, 4] random::int;
+        }
+        else if [code == 5] do
+        {
+            kind = "boost";
+            ammo = 0;
+        }
+        else if [code == 6] do
+        {
+            kind = "health";
+            ammo = 0;
+        }
+        else if [code == 7] do
+        {
+            kind = "gravity";
+            ammo = 1 + [1, 4] random::int;
+        }
+        else if [code == 8] do
+        {
+            kind = "health_boost";
+            ammo = 0;
+        }
+        let cos_heading = [heading] math::cos;
+        let sin_heading = [heading] math::sin;
+        ret [
+            kind = kind, ammo = ammo, x = x, y = y,
+            vx = cos_heading * drift, vy = sin_heading * drift,
+            born = elapsed, dead = 0
+        ];
+    }
+
+    //
+    //!\brief Creates a spiky space mine drifting across the field.
+    //
+    f::new_mine [x, y, elapsed]
+    {
+        let heading = [0, 628] random::int * 1%;
+        let drift = 20.0 + [0, 24] random::int * 1.0;
+        let cos_heading = [heading] math::cos;
+        let sin_heading = [heading] math::sin;
+        ret [
+            x = x, y = y,
+            vx = cos_heading * drift, vy = sin_heading * drift,
+            born = elapsed, dead = 0
+        ];
+    }
+
+    //
+    //!\brief Applies a collected drop's effect to the game state.
+    //!\param state - The mutable game state hash created by the game.
+    //!\param drop - The collected drop hash, already marked dead by the caller.
+    //
+    f::apply [state, drop]
+    {
+        if [drop.kind == "health"] do
+        {
+            state.health += 35;
+            if [state.health > state.max_health] do
+            {
+                state.health = state.max_health;
+            }
+        }
+        else if [drop.kind == "health_boost"] do
+        {
+            // repeat pickups refresh the timer without stacking the capacity
+            state.health += state.base_health + 50 - state.max_health;
+            state.max_health = state.base_health + 50;
+            state.health_boost_until = state.elapsed + 20.0;
+        }
+        else if [drop.kind == "shield"] do
+        {
+            // random::int is half-open, so 61 yields a 10-60 second shield
+            let shield_time = [10, 61] random::int * 1.0;
+            state.shield_until = state.elapsed + shield_time;
+        }
+        else if [drop.kind == "boost"] do
+        {
+            // the boost unlock is permanent for this run
+            state.boost_owned = 1;
+        }
+        else
+        {
+            // missile, laser, spread, bomb, and gravity drops all carry ammo
+            state.weapons = [state.weapons, drop.kind, drop.ammo] kit::add_ammo;
+        }
+    }
+}

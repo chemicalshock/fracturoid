@@ -1,0 +1,110 @@
+#!/usr/bin/env fracture
+// -------------------------------------------------------------
+//
+//!\file weapons.frac
+//!\brief Routes firing, weapon cycling, and ammo fallback across the weapon files.
+//!\author Colin J.D. Stewart
+//
+// -------------------------------------------------------------
+
+import "weapons/blaster.frac" as blaster;
+import "weapons/missile.frac" as missile;
+import "weapons/laser.frac" as laser;
+import "weapons/spread.frac" as spread;
+import "weapons/bomb.frac" as bomb;
+import "weapons/gravitybomb.frac" as gravitybomb;
+import "weapons/kit.frac" as kit;
+
+module::weapons
+{
+    //
+    //!\brief Builds the weapon registry on first use and stores it on the state.
+    //!\param state - The mutable game state hash created by the game.
+    //
+    f::ensure_registry [state]
+    {
+        if [state.weapon_registry == null] do
+        {
+            // the registry order defines the cycle order; slot 0 is the
+            // always-available blaster
+            let defs = [
+                [name = "blaster", fn = ref blaster::fire],
+                [name = "missile", fn = ref missile::fire],
+                [name = "laser", fn = ref laser::fire],
+                [name = "spread", fn = ref spread::fire],
+                [name = "bomb", fn = ref bomb::fire],
+                [name = "gravity", fn = ref gravitybomb::fire]
+            ];
+            state.weapon_registry = defs;
+        }
+    }
+
+    //
+    //!\brief Selects the next weapon when the cycle flag is set.
+    //!\param state - The mutable game state hash created by the game.
+    //!\param controls - A hash with a weapon_cycle rising-edge flag.
+    //
+    f::cycle [state, controls]
+    {
+        [state] ensure_registry;
+        if [controls.weapon_cycle > 0] do
+        {
+            let registry = state.weapon_registry;
+            let count = registry:size;
+            // bonus weapons with no ammo left are skipped, and the blaster
+            // slot always wraps to the fallback
+            let current = state.weapon_selected;
+            let found = current;
+            let index = 1;
+            while [index < count] do
+            {
+                let slot = (current + index) % count;
+                if [slot == 0] do
+                {
+                    // the blaster is always available, so wrap to it
+                    found = 0;
+                    break;
+                }
+                let entry = registry[slot];
+                let ammo = [state.weapons, entry.name] kit::weapon_ammo;
+                if [ammo > 0] do
+                {
+                    found = slot;
+                    break;
+                }
+                index += 1;
+            }
+            state.weapon_selected = found;
+        }
+    }
+
+    //
+    //!\brief Runs the weapon step: cycle, ammo fallback, and firing dispatch.
+    //!\param state - The mutable game state hash created by the game.
+    //!\param controls - A hash with turn, thrust, fire, and weapon_cycle flags.
+    //!\param dt - The fixed simulation step in seconds.
+    //
+    f::fire [state, controls, dt]
+    {
+        [state, controls] cycle;
+        let registry = state.weapon_registry;
+        // bonus weapons with no ammo left fall back to the blaster
+        if [state.weapon_selected > 0] do
+        {
+            let entry = registry[state.weapon_selected];
+            let ammo = [state.weapons, entry.name] kit::weapon_ammo;
+            if [ammo <= 0] do
+            {
+                state.weapon_selected = 0;
+            }
+        }
+        let active = registry[state.weapon_selected];
+        state.active_weapon = active.name;
+        for [index in 0 .. registry:size - 1] do
+        {
+            let entry = registry[index];
+            let fn = entry.fn;
+            [state, controls, dt] fn;
+        }
+    }
+}
