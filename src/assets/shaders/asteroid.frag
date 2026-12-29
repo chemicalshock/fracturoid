@@ -11,7 +11,7 @@
 //
 // -------------------------------------------------------------
 
-#version 120
+#version 140
 
 uniform vec3 tint;
 uniform vec2 centre;
